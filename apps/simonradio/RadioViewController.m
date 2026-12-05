@@ -61,14 +61,14 @@ static NSString *const kWorkerURLKey = @"simonradio_worker_url_v1";
 
 - (void)loadPresetsAndFavorites {
 	self.presets = @[
-		@{@"name": @"Groove Salad — Chill / Ambient", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/groovesalad-128-mp3"},
-		@{@"name": @"Fluid — Lofi / Instrumental Hip-Hop", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/fluid-128-mp3"},
-		@{@"name": @"Lush — Chill Vocals", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/lush-128-mp3"},
-		@{@"name": @"Drone Zone — Ngủ ngon / Thư giãn", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/dronezone-128-mp3"},
-		@{@"name": @"Beat Blender — Deep House / Chill", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/beatblender-128-mp3"},
-		@{@"name": @"Illinois Street Lounge — Jazz / Lounge", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/illstreet-128-mp3"},
-		@{@"name": @"Folk Forward — Acoustic / Indie", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/folkfwd-128-mp3"},
-		@{@"name": @"Deep Space One — Tập trung học/làm", @"tag": @"SomaFM • MP3 128k (HTTP)", @"url": @"http://ice1.somafm.com/deepspaceone-128-mp3"},
+		@{@"name": @"Groove Salad — Chill / Ambient", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/groovesalad-128-mp3"},
+		@{@"name": @"Fluid — Lofi / Instrumental Hip-Hop", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/fluid-128-mp3"},
+		@{@"name": @"Lush — Chill Vocals", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/lush-128-mp3"},
+		@{@"name": @"Drone Zone — Ngủ ngon / Thư giãn", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/dronezone-128-mp3"},
+		@{@"name": @"Beat Blender — Deep House / Chill", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/beatblender-128-mp3"},
+		@{@"name": @"Illinois Street Lounge — Jazz / Lounge", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/illstreet-128-mp3"},
+		@{@"name": @"Folk Forward — Acoustic / Indie", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/folkfwd-128-mp3"},
+		@{@"name": @"Deep Space One — Tập trung học/làm", @"tag": @"SomaFM • MP3 128k", @"url": @"https://ice1.somafm.com/deepspaceone-128-mp3"},
 		@{@"name": @"VOV1 — Đài Tiếng nói Việt Nam", @"tag": @"Việt Nam • HLS AAC", @"url": @"https://str.vov.gov.vn/vovlive/vov1vov5Vietnamese.sdp_aac/playlist.m3u8"},
 		@{@"name": @"VOV Giao Thông Hà Nội", @"tag": @"Việt Nam • HLS", @"url": @"https://play.vovgiaothong.vn/live/gthn/playlist.m3u8"}
 	];
