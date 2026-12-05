@@ -51,16 +51,53 @@ async function fetchJson(url, timeoutMs = 7000) {
   }
 }
 
+async function searchArchive(q, httpOrigin) {
+  const safeQ = q.replace(/["()\\]/g, ' ').trim();
+  if (!safeQ) return [];
+  const url = `https://archive.org/advancedsearch.php?q=${encodeURIComponent(`mediatype:audio AND (${safeQ})`)}&fl[]=identifier&fl[]=title&fl[]=creator&sort[]=downloads+desc&rows=20&output=json`;
+  const data = await fetchJson(url, 8000);
+  const docs = (data && data.response && Array.isArray(data.response.docs)) ? data.response.docs : [];
+  return docs.map((d) => {
+    const id = d.identifier;
+    if (!id) return null;
+    const title = Array.isArray(d.title) ? d.title[0] : (d.title || id);
+    const creator = Array.isArray(d.creator) ? d.creator[0] : (d.creator || 'Archive');
+    return {
+      name: String(title).slice(0, 80),
+      tag: `MP3 • ${String(creator).slice(0, 30)}`,
+      url: `${httpOrigin}/archive/${encodeURIComponent(id)}.mp3`
+    };
+  }).filter(Boolean);
+}
+
+async function resolveArchiveMp3(id) {
+  const meta = await fetchJson(`https://archive.org/metadata/${encodeURIComponent(id)}`, 8000);
+  const files = (meta && Array.isArray(meta.files)) ? meta.files : [];
+  const mp3s = files.filter((f) => f && typeof f.name === 'string' && /\.mp3$/i.test(f.name));
+  if (mp3s.length === 0) return null;
+  const pick = mp3s.find((f) => !/_64kb\.mp3$/i.test(f.name)) || mp3s[0];
+  const encodedName = pick.name.split('/').map(encodeURIComponent).join('/');
+  return `https://archive.org/download/${encodeURIComponent(id)}/${encodedName}`;
+}
+
 async function searchAudius(q, httpOrigin) {
   const data = await fetchJson(
     `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=simonradio`
   );
   const rows = (data && Array.isArray(data.data)) ? data.data : [];
-  return rows.slice(0, 30).map((t) => ({
+  return rows.slice(0, 15).map((t) => ({
     name: t.title || 'Untitled',
     tag: `Audius • ${(t.user && t.user.name) ? t.user.name : 'MP3'}`,
     url: `${httpOrigin}/audius/${encodeURIComponent(t.id)}.mp3`
   }));
+}
+
+async function searchMusic(q, httpOrigin) {
+  const [arch, aud] = await Promise.all([
+    searchArchive(q, httpOrigin),
+    searchAudius(q, httpOrigin)
+  ]);
+  return [...arch, ...aud];
 }
 
 async function searchYouTube(q, httpOrigin) {
@@ -149,15 +186,23 @@ export default {
     const httpOrigin = u.origin.replace(/^https:/, 'http:');
 
     if (path === '/' || path === '/health') {
-      return jsonResp({ ok: true, service: 'simonradio-proxy', version: '1.1.2' });
+      return jsonResp({ ok: true, service: 'simonradio-proxy', version: '1.1.3' });
     }
 
     if (path === '/search') {
       const q = (u.searchParams.get('q') || '').trim();
       const src = (u.searchParams.get('src') || 'audius').toLowerCase();
       if (!q) return jsonResp({ items: [] });
-      const items = (src === 'yt') ? await searchYouTube(q, httpOrigin) : await searchAudius(q, httpOrigin);
+      const items = (src === 'yt') ? await searchYouTube(q, httpOrigin) : await searchMusic(q, httpOrigin);
       return jsonResp({ src, count: items.length, items });
+    }
+
+    if (path.startsWith('/archive/')) {
+      const id = decodeURIComponent(path.slice('/archive/'.length).replace(/\.mp3$/i, ''));
+      if (!id) return jsonResp({ error: 'invalid_id' }, 400);
+      const mp3Url = await resolveArchiveMp3(id);
+      if (!mp3Url) return jsonResp({ error: 'no_mp3_in_archive', id }, 404);
+      return proxyAudio(mp3Url, request, 'audio/mpeg');
     }
 
     if (path.startsWith('/audius/')) {
