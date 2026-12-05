@@ -224,10 +224,10 @@ static NSString *const kWorkerURLKey = @"simonradio_worker_url_v1";
 
 - (NSString *)workerBaseURL {
 	NSString *u = [[NSUserDefaults standardUserDefaults] stringForKey:kWorkerURLKey];
-	if (!u) return @"";
+	if (!u || u.length == 0) return @"https://simonradio-proxy.simon-x-smg.workers.dev";
 	u = [u stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	while ([u hasSuffix:@"/"]) u = [u substringToIndex:u.length - 1];
-	return u;
+	return u.length ? u : @"https://simonradio-proxy.simon-x-smg.workers.dev";
 }
 
 - (void)onConfigWorker {
