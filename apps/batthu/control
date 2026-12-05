@@ -1,0 +1,9 @@
+Package: com.ntdat911.batthu
+Name: Bat Thu Vo Chuong
+Depends: firmware (>= 8.0)
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Mini game giai do ve chuong bat thu cho iOS 8.4 (32-bit iPad)
+Maintainer: ntdat911
+Author: ntdat911
+Section: Games

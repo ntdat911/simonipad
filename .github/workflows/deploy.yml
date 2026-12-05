@@ -1,0 +1,37 @@
+name: Deploy Cydia Repo
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'debs/**'
+      - 'index.html'
+      - 'CydiaIcon.png'
+      - 'build-repo.sh'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install APT tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev apt-utils gzip bzip2
+
+      - name: Build Cydia APT metadata
+        run: |
+          chmod +x build-repo.sh
+          ./build-repo.sh site
+
+      - name: Publish to gh-pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./site

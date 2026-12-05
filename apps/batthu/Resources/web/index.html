@@ -1,0 +1,719 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Bắt Thú Vô Chuồng</title>
+<style>
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
+html, body {
+  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+  background: #f8f8f0; color: #794f27;
+  font-family: -apple-system, "Helvetica Neue", Helvetica, Arial, sans-serif;
+  font-size: 14px;
+}
+.topbar {
+  position: absolute; top: 0; left: 0; right: 0; height: 54px;
+  background: #f0e8d8; border-bottom: 2px solid #dcd8d1;
+  padding: 8px 12px; z-index: 30;
+}
+.topbar-row { width: 100%; height: 36px; line-height: 36px; }
+.top-left { float: left; }
+.top-right { float: right; }
+.pill {
+  display: inline-block; padding: 2px 10px; border-radius: 14px;
+  background: #fff; border: 2px solid #dcd8d1; font-weight: 700;
+  font-size: 13px; margin-right: 6px; vertical-align: middle; line-height: 24px;
+}
+.pill-green { background: #eaf6ef; border-color: #9fd1b5; color: #1b6b49; }
+button {
+  font-family: inherit; font-size: 13px; font-weight: 700; color: #794f27;
+  background: #fff; border: 2px solid #dcd8d1; border-radius: 14px;
+  padding: 5px 12px; margin-left: 6px; vertical-align: middle; outline: none;
+}
+.btn-primary { background: #cf3d3d; border-color: #ab2b2b; color: #fff; }
+.btn-soft { background: #eaf6ef; border-color: #9fd1b5; color: #1b6b49; }
+
+.hold-bar-wrap {
+  position: absolute; top: 54px; left: 0; right: 0; height: 6px;
+  background: #e9e2d3; z-index: 25;
+}
+.hold-bar {
+  width: 0%; height: 100%; background: #299b62;
+  -webkit-transition: width 0.08s linear; transition: width 0.08s linear;
+}
+
+.stage {
+  position: absolute; top: 60px; left: 0; right: 0; bottom: 0;
+  overflow: hidden; background: #f8f8f0;
+  background-image: radial-gradient(#e5dfd0 1.2px, transparent 1.2px);
+  background-size: 24px 24px;
+}
+#penCanvas {
+  position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+  z-index: 5;
+}
+#crittersLayer {
+  position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+  z-index: 10; pointer-events: none;
+}
+.critter {
+  position: absolute; top: 0; left: 0; width: 52px; height: 46px;
+  margin-left: -26px; margin-top: -23px;
+  will-change: transform;
+}
+.critter.santa { width: 62px; height: 56px; margin-left: -31px; margin-top: -28px; }
+.critter svg { display: block; width: 100%; height: 100%; }
+.critter .warn {
+  display: none; position: absolute; top: -20px; left: 50%; margin-left: -11px;
+  width: 22px; height: 22px; line-height: 20px; text-align: center;
+  border-radius: 50%; background: #cf3d3d; color: #fff; font-weight: 900;
+  font-size: 13px; border: 2px solid #fff;
+}
+.critter.warning .warn { display: block; }
+.critter.in-pen { opacity: 0.96; }
+
+@-webkit-keyframes legL { 0%,100%{-webkit-transform:translateY(0)} 50%{-webkit-transform:translateY(-2.5px)} }
+@-webkit-keyframes legR { 0%,100%{-webkit-transform:translateY(-2.5px)} 50%{-webkit-transform:translateY(0)} }
+.critter.moving .leg-l { -webkit-animation: legL 0.24s infinite; }
+.critter.moving .leg-r { -webkit-animation: legR 0.24s infinite; }
+
+.banner {
+  position: absolute; top: 14px; left: 50%; -webkit-transform: translateX(-50%);
+  transform: translateX(-50%); z-index: 20;
+  background: rgba(255,255,255,0.94); border: 2px solid #dcd8d1;
+  border-radius: 16px; padding: 8px 16px; font-weight: 700;
+  color: #794f27; text-align: center; max-width: 90%;
+  pointer-events: none;
+}
+.banner.hide { display: none; }
+
+.modal {
+  display: none; position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+  background: rgba(62,44,32,0.45); z-index: 40;
+}
+.modal.open { display: block; }
+.modal-box {
+  position: absolute; top: 50%; left: 50%;
+  width: 300px; margin-left: -150px; margin-top: -115px;
+  background: #fff; border: 3px solid #dcd8d1; border-radius: 20px;
+  padding: 20px; text-align: center;
+}
+.modal-box h2 { margin: 0 0 8px; font-size: 20px; color: #794f27; }
+.modal-box p { margin: 0 0 16px; color: #8c7b66; font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="topbar-row">
+    <div class="top-left">
+      <span class="pill" id="levelPill">Màn 1</span>
+      <span class="pill pill-green" id="countPill">0 / 3</span>
+      <span class="pill" id="bestPill">Kỷ lục: 1</span>
+    </div>
+    <div class="top-right">
+      <button type="button" id="btnRedraw">Vẽ lại chuồng</button>
+      <button type="button" class="btn-primary" id="btnRestart">Chơi lại</button>
+    </div>
+  </div>
+</div>
+<div class="hold-bar-wrap"><div class="hold-bar" id="holdBar"></div></div>
+
+<div class="stage" id="stage">
+  <canvas id="penCanvas"></canvas>
+  <div id="crittersLayer"></div>
+  <div class="banner" id="banner">Dùng tay vẽ 1 vòng khép kín làm chuồng (hình gì cũng được)</div>
+</div>
+
+<div class="modal" id="winModal">
+  <div class="modal-box">
+    <h2 id="winTitle">Qua màn!</h2>
+    <p id="winDesc">Đàn thú đã chịu nằm yên trong chuồng!</p>
+    <button type="button" class="btn-primary" id="btnNext">Màn tiếp theo</button>
+    <button type="button" id="btnNextRedraw">Đổi chuồng mới</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  var SVG_TYPES = [
+    {
+      name: 'cat', w: 52, h: 46, cls: '',
+      svg: '<svg viewBox="0 -6 44 38" fill="none" stroke="#3e2c20" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M9 14 Q8 7 14 10 Z" fill="#264653"/><path d="M35 14 Q36 7 30 10 Z" fill="#264653"/>' +
+        '<rect x="7" y="9" width="30" height="19" rx="7" fill="#264653"/>' +
+        '<path d="M13 9 Q20 -4 33 1.5 L29 9 Z" fill="#cf3d3d"/>' +
+        '<rect x="11" y="7" width="20" height="4.2" rx="2.1" fill="#ffffff"/>' +
+        '<circle cx="34.5" cy="2.5" r="2.8" fill="#ffffff"/>' +
+        '<circle cx="16" cy="17.5" r="2.2" fill="#faedcd" stroke="none"/><circle cx="28" cy="17.5" r="2.2" fill="#faedcd" stroke="none"/>' +
+        '<ellipse cx="12.5" cy="21" rx="2.5" ry="1.4" fill="#f4978e" stroke="none"/><ellipse cx="31.5" cy="21" rx="2.5" ry="1.4" fill="#f4978e" stroke="none"/>' +
+        '<path d="M19 21.5 Q20.5 23.5 22 21.5 Q23.5 23.5 25 21.5" stroke="#faedcd" stroke-width="1.6" fill="none"/>' +
+        '<g class="leg-l"><ellipse cx="14" cy="28" rx="3.2" ry="2.3" fill="#218559"/></g>' +
+        '<g class="leg-r"><ellipse cx="30" cy="28" rx="3.2" ry="2.3" fill="#218559"/></g></svg>'
+    },
+    {
+      name: 'chick', w: 52, h: 46, cls: '',
+      svg: '<svg viewBox="0 -6 44 38" fill="none" stroke="#3e2c20" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<ellipse cx="22" cy="18.5" rx="14" ry="11" fill="#f7d04a"/>' +
+        '<path d="M14 8.5 Q21 -4 33 1 L28.5 8.5 Z" fill="#cf3d3d"/>' +
+        '<rect x="12" y="6.5" width="19" height="4" rx="2" fill="#ffffff"/>' +
+        '<circle cx="34.2" cy="2" r="2.6" fill="#ffffff"/>' +
+        '<circle cx="16.5" cy="17" r="1.8" fill="#3e2c20" stroke="none"/><circle cx="27.5" cy="17" r="1.8" fill="#3e2c20" stroke="none"/>' +
+        '<ellipse cx="13.5" cy="20.2" rx="2.3" ry="1.3" fill="#f4978e" stroke="none"/><ellipse cx="30.5" cy="20.2" rx="2.3" ry="1.3" fill="#f4978e" stroke="none"/>' +
+        '<polygon points="19.5,19 24.5,19 22,22.2" fill="#e76f51" stroke-width="1.6"/>' +
+        '<g class="leg-l"><ellipse cx="14" cy="28" rx="3" ry="2.2" fill="#f5c31c"/></g>' +
+        '<g class="leg-r"><ellipse cx="30" cy="28" rx="3" ry="2.2" fill="#f5c31c"/></g></svg>'
+    },
+    {
+      name: 'bunny', w: 52, h: 46, cls: '',
+      svg: '<svg viewBox="0 -6 44 38" fill="none" stroke="#3e2c20" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<ellipse cx="14.5" cy="8.5" rx="3.4" ry="7" fill="#fffdf7"/><ellipse cx="29.5" cy="8.5" rx="3.4" ry="7" fill="#fffdf7"/>' +
+        '<ellipse cx="14.5" cy="8.8" rx="1.5" ry="4" fill="#f4978e" stroke="none"/><ellipse cx="29.5" cy="8.8" rx="1.5" ry="4" fill="#f4978e" stroke="none"/>' +
+        '<ellipse cx="22" cy="19" rx="14.5" ry="10.5" fill="#fffdf7"/>' +
+        '<path d="M17 9.5 Q21.5 -2.5 27.5 2 L26.5 9.5 Z" fill="#cf3d3d"/>' +
+        '<rect x="16" y="7.8" width="12" height="3.4" rx="1.7" fill="#ffffff"/>' +
+        '<circle cx="28" cy="2.6" r="2.2" fill="#ffffff"/>' +
+        '<circle cx="16.5" cy="17.5" r="1.8" fill="#3e2c20" stroke="none"/><circle cx="27.5" cy="17.5" r="1.8" fill="#3e2c20" stroke="none"/>' +
+        '<ellipse cx="13" cy="20.8" rx="2.4" ry="1.4" fill="#f4978e" stroke="none"/><ellipse cx="31" cy="20.8" rx="2.4" ry="1.4" fill="#f4978e" stroke="none"/>' +
+        '<path d="M19 21 Q20.5 23 22 21 Q23.5 23 25 21" stroke="#3e2c20" stroke-width="1.6" fill="none"/>' +
+        '<g class="leg-l"><ellipse cx="14" cy="28" rx="3.2" ry="2.2" fill="#fffdf7"/></g>' +
+        '<g class="leg-r"><ellipse cx="30" cy="28" rx="3.2" ry="2.2" fill="#fffdf7"/></g></svg>'
+    },
+    {
+      name: 'panda', w: 52, h: 46, cls: '',
+      svg: '<svg viewBox="0 -6 44 38" fill="none" stroke="#3e2c20" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<circle cx="12" cy="10" r="4.5" fill="#3e2c20"/><circle cx="32" cy="10" r="4.5" fill="#3e2c20"/>' +
+        '<ellipse cx="22" cy="18.5" rx="14.5" ry="10.5" fill="#ffffff"/>' +
+        '<path d="M15.5 8.5 Q22 -3.5 31.5 1.2 L28.5 8.5 Z" fill="#cf3d3d"/>' +
+        '<rect x="14.5" y="6.8" width="15" height="3.6" rx="1.8" fill="#ffffff"/>' +
+        '<circle cx="32.5" cy="2" r="2.4" fill="#ffffff"/>' +
+        '<ellipse cx="16" cy="17.5" rx="3.8" ry="3.2" fill="#3e2c20" stroke="none"/><ellipse cx="28" cy="17.5" rx="3.8" ry="3.2" fill="#3e2c20" stroke="none"/>' +
+        '<circle cx="16.3" cy="17.2" r="1.3" fill="#ffffff" stroke="none"/><circle cx="27.7" cy="17.2" r="1.3" fill="#ffffff" stroke="none"/>' +
+        '<ellipse cx="12.5" cy="21" rx="2.3" ry="1.3" fill="#f4978e" stroke="none"/><ellipse cx="31.5" cy="21" rx="2.3" ry="1.3" fill="#f4978e" stroke="none"/>' +
+        '<ellipse cx="22" cy="20" rx="1.8" ry="1.2" fill="#3e2c20" stroke="none"/>' +
+        '<path d="M20 22 Q22 24 24 22" stroke="#3e2c20" stroke-width="1.6" fill="none"/>' +
+        '<g class="leg-l"><ellipse cx="14" cy="28" rx="3.2" ry="2.2" fill="#3e2c20"/></g>' +
+        '<g class="leg-r"><ellipse cx="30" cy="28" rx="3.2" ry="2.2" fill="#3e2c20"/></g></svg>'
+    },
+    {
+      name: 'frog', w: 52, h: 46, cls: '',
+      svg: '<svg viewBox="0 -6 44 38" fill="none" stroke="#3e2c20" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<circle cx="14.5" cy="11" r="4.6" fill="#85cc45"/><circle cx="29.5" cy="11" r="4.6" fill="#85cc45"/>' +
+        '<circle cx="14.5" cy="11" r="2.1" fill="#ffffff" stroke="none"/><circle cx="29.5" cy="11" r="2.1" fill="#ffffff" stroke="none"/>' +
+        '<circle cx="14.8" cy="11" r="1.2" fill="#3e2c20" stroke="none"/><circle cx="29.2" cy="11" r="1.2" fill="#3e2c20" stroke="none"/>' +
+        '<ellipse cx="22" cy="20" rx="14.5" ry="9.2" fill="#85cc45"/>' +
+        '<path d="M17.5 11 Q21.5 -0.5 27.5 3.5 L26.5 11 Z" fill="#cf3d3d"/>' +
+        '<rect x="16.5" y="9.4" width="11" height="3.2" rx="1.6" fill="#ffffff"/>' +
+        '<circle cx="28.2" cy="4" r="2.1" fill="#ffffff"/>' +
+        '<ellipse cx="13" cy="20.5" rx="2.4" ry="1.3" fill="#f4978e" stroke="none"/><ellipse cx="31" cy="20.5" rx="2.4" ry="1.3" fill="#f4978e" stroke="none"/>' +
+        '<path d="M17.5 21.5 Q22 25 26.5 21.5" stroke="#3e2c20" stroke-width="1.7" fill="none"/>' +
+        '<g class="leg-l"><ellipse cx="14" cy="28" rx="3.2" ry="2.2" fill="#6fba2c"/></g>' +
+        '<g class="leg-r"><ellipse cx="30" cy="28" rx="3.2" ry="2.2" fill="#6fba2c"/></g></svg>'
+    },
+    {
+      name: 'santa', w: 62, h: 56, cls: 'santa',
+      svg: '<svg viewBox="0 0 58 52" fill="none" stroke="#3e2c20" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M5 24 Q2 34 8 40 L20 39 Q22 30 16 23 Z" fill="#b8763e"/>' +
+        '<ellipse cx="31" cy="35" rx="15" ry="12" fill="#cf3d3d"/>' +
+        '<rect x="28.5" y="26" width="5" height="19" rx="2.2" fill="#ffffff" stroke="none"/>' +
+        '<rect x="16.5" y="34" width="29" height="4.2" rx="2" fill="#3e2c20" stroke="none"/>' +
+        '<rect x="27.5" y="33.2" width="7" height="5.8" rx="1.4" fill="#ffd026" stroke="#3e2c20" stroke-width="1.8"/>' +
+        '<rect x="18" y="42.5" width="26" height="4.2" rx="2.1" fill="#ffffff"/>' +
+        '<circle cx="31" cy="21" r="10.5" fill="#fde0c5"/>' +
+        '<path d="M20 22 Q20 34 31 35 Q42 34 42 22 Q37 26 31 24.5 Q25 26 20 22 Z" fill="#ffffff"/>' +
+        '<circle cx="27" cy="19" r="1.7" fill="#3e2c20" stroke="none"/><circle cx="35" cy="19" r="1.7" fill="#3e2c20" stroke="none"/>' +
+        '<circle cx="31" cy="21.5" r="2.1" fill="#e05a5a" stroke="none"/>' +
+        '<path d="M21 14 Q28 1 44 6.5 L40 14 Z" fill="#cf3d3d"/>' +
+        '<rect x="19" y="11.5" width="24" height="5" rx="2.5" fill="#ffffff"/>' +
+        '<circle cx="46" cy="8.5" r="3.4" fill="#ffffff"/>' +
+        '<g class="leg-l"><ellipse cx="24" cy="48.5" rx="4.6" ry="2.8" fill="#3e2c20"/></g>' +
+        '<g class="leg-r"><ellipse cx="38" cy="48.5" rx="4.6" ry="2.8" fill="#3e2c20"/></g></svg>'
+    }
+  ];
+
+  var stage = document.getElementById('stage');
+  var canvas = document.getElementById('penCanvas');
+  var ctx = canvas.getContext('2d');
+  var crittersLayer = document.getElementById('crittersLayer');
+  var banner = document.getElementById('banner');
+  var levelPill = document.getElementById('levelPill');
+  var countPill = document.getElementById('countPill');
+  var bestPill = document.getElementById('bestPill');
+  var holdBar = document.getElementById('holdBar');
+  var winModal = document.getElementById('winModal');
+  var winTitle = document.getElementById('winTitle');
+  var winDesc = document.getElementById('winDesc');
+
+  var W = 320, H = 400;
+  var level = 1;
+  var bestLevel = 1;
+  try {
+    var savedBest = parseInt(localStorage.getItem('batthu_best') || '1', 10);
+    if (savedBest > 1) bestLevel = savedBest;
+  } catch (e) {}
+
+  var mode = 'draw'; // 'draw' | 'play' | 'win'
+  var drawing = false;
+  var rawPts = [];
+  var penPoly = null;
+  var penCenter = { x: 160, y: 200 };
+  var critters = [];
+  var dragging = null;
+  var holdTime = 0;
+  var HOLD_GOAL = 2.0;
+  var lastTs = 0;
+
+  function resize() {
+    W = stage.clientWidth || window.innerWidth;
+    H = stage.clientHeight || (window.innerHeight - 60);
+    canvas.width = W;
+    canvas.height = H;
+    drawPen();
+  }
+
+  function polyArea(pts) {
+    var a = 0, i, j, n = pts.length;
+    for (i = 0, j = n - 1; i < n; j = i++) {
+      a += (pts[j].x + pts[i].x) * (pts[j].y - pts[i].y);
+    }
+    return Math.abs(a * 0.5);
+  }
+
+  function polyCenter(pts) {
+    var sx = 0, sy = 0, i;
+    for (i = 0; i < pts.length; i++) { sx += pts[i].x; sy += pts[i].y; }
+    return { x: sx / pts.length, y: sy / pts.length };
+  }
+
+  function pointInPoly(x, y, pts) {
+    if (!pts || pts.length < 3) return false;
+    var inside = false, i, j, xi, yi, xj, yj;
+    for (i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      xi = pts[i].x; yi = pts[i].y;
+      xj = pts[j].x; yj = pts[j].y;
+      if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 0.00001) + xi)) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  function setBanner(msg) {
+    if (!msg) {
+      banner.className = 'banner hide';
+    } else {
+      banner.textContent = msg;
+      banner.className = 'banner';
+    }
+  }
+
+  function drawPen() {
+    ctx.clearRect(0, 0, W, H);
+    var pts = drawing ? rawPts : penPoly;
+    if (!pts || pts.length < 2) return;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (var i = 1; i < pts.length; i++) {
+      ctx.lineTo(pts[i].x, pts[i].y);
+    }
+    if (!drawing) {
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(159, 209, 181, 0.34)';
+      ctx.fill();
+      ctx.lineWidth = 8;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = '#a97442';
+      ctx.stroke();
+      ctx.lineWidth = 3;
+      ctx.setLineDash([10, 8]);
+      ctx.strokeStyle = '#6c431f';
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Fence posts along perimeter
+      var step = Math.max(1, Math.floor(pts.length / 16));
+      for (var k = 0; k < pts.length; k += step) {
+        ctx.beginPath();
+        ctx.arc(pts[k].x, pts[k].y, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = '#d4a36a';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#5c3818';
+        ctx.stroke();
+      }
+    } else {
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = '#cf3d3d';
+      ctx.setLineDash([8, 6]);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function levelCount(lv) {
+    return Math.min(10, 2 + lv);
+  }
+
+  function nextEscapeDelay() {
+    var base = Math.max(2.0, 6.2 - level * 0.45);
+    return base + Math.random() * 3.0;
+  }
+
+  function spawnCritters() {
+    crittersLayer.innerHTML = '';
+    critters = [];
+    holdTime = 0;
+    holdBar.style.width = '0%';
+    var total = levelCount(level);
+    var speedBase = 85 + level * 16;
+
+    for (var i = 0; i < total; i++) {
+      var spec = SVG_TYPES[i % SVG_TYPES.length];
+      var el = document.createElement('div');
+      el.className = 'critter moving ' + spec.cls;
+      el.innerHTML = '<span class="warn">!</span>' + spec.svg;
+      crittersLayer.appendChild(el);
+
+      // Pick spawn outside pen
+      var sx = 40 + Math.random() * (W - 80);
+      var sy = 40 + Math.random() * (H - 80);
+      for (var tries = 0; tries < 30; tries++) {
+        if (!pointInPoly(sx, sy, penPoly)) break;
+        sx = 35 + Math.random() * (W - 70);
+        sy = 35 + Math.random() * (H - 70);
+      }
+
+      var ang = Math.random() * Math.PI * 2;
+      var spd = speedBase * (0.85 + Math.random() * 0.35);
+      critters.push({
+        el: el,
+        x: sx,
+        y: sy,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        speed: spd,
+        inPen: false,
+        escapeTimer: nextEscapeDelay(),
+        jumping: false,
+        jumpT: 0,
+        jumpSx: 0, jumpSy: 0, jumpEx: 0, jumpEy: 0,
+        turnTimer: 0.6 + Math.random() * 1.4,
+        facing: 1
+      });
+    }
+    updateHUD();
+  }
+
+  function updateHUD() {
+    var inCount = 0;
+    for (var i = 0; i < critters.length; i++) {
+      if (critters[i].inPen && !critters[i].jumping && critters[i] !== dragging) inCount++;
+    }
+    levelPill.textContent = 'Màn ' + level;
+    countPill.textContent = inCount + ' / ' + (critters.length || levelCount(level));
+    bestPill.textContent = 'Kỷ lục: ' + bestLevel;
+  }
+
+  function getStagePoint(ev) {
+    var rect = stage.getBoundingClientRect();
+    var p = (ev.touches && ev.touches.length) ? ev.touches[0] :
+            (ev.changedTouches && ev.changedTouches.length) ? ev.changedTouches[0] : ev;
+    return { x: p.clientX - rect.left, y: p.clientY - rect.top };
+  }
+
+  function findCritterAt(x, y) {
+    var best = null, bestD = 44 * 44;
+    for (var i = critters.length - 1; i >= 0; i--) {
+      var c = critters[i];
+      var dx = c.x - x, dy = c.y - y;
+      var d2 = dx * dx + dy * dy;
+      if (d2 < bestD) { bestD = d2; best = c; }
+    }
+    return best;
+  }
+
+  function onDown(ev) {
+    if (mode === 'win') return;
+    ev.preventDefault();
+    var pt = getStagePoint(ev);
+
+    if (mode === 'draw') {
+      drawing = true;
+      rawPts = [pt];
+      drawPen();
+      return;
+    }
+
+    if (mode === 'play') {
+      var c = findCritterAt(pt.x, pt.y);
+      if (c) {
+        dragging = c;
+        c.jumping = false;
+        c.x = pt.x;
+        c.y = pt.y;
+        // Touching a warning critter resets its jump timer!
+        if (c.inPen && c.escapeTimer < 1.3) {
+          c.escapeTimer = nextEscapeDelay();
+        }
+        renderCritter(c, true, 0);
+      }
+    }
+  }
+
+  function onMove(ev) {
+    if (mode === 'win') return;
+    if (drawing) {
+      ev.preventDefault();
+      var pt = getStagePoint(ev);
+      var prev = rawPts[rawPts.length - 1];
+      var dx = pt.x - prev.x, dy = pt.y - prev.y;
+      if (dx * dx + dy * dy >= 144) {
+        rawPts.push(pt);
+        drawPen();
+      }
+      return;
+    }
+    if (dragging) {
+      ev.preventDefault();
+      var p2 = getStagePoint(ev);
+      dragging.x = Math.max(24, Math.min(W - 24, p2.x));
+      dragging.y = Math.max(24, Math.min(H - 24, p2.y));
+      renderCritter(dragging, true, 0);
+    }
+  }
+
+  function onUp(ev) {
+    if (drawing) {
+      drawing = false;
+      var area = rawPts.length >= 4 ? polyArea(rawPts) : 0;
+      if (area < 5500) {
+        rawPts = [];
+        drawPen();
+        setBanner('Chuồng nhỏ quá! Hãy vẽ 1 vòng to hơn nhé');
+        return;
+      }
+      if (area > W * H * 0.62) {
+        rawPts = [];
+        drawPen();
+        setBanner('Chuồng quá to! Chừa chỗ cho thú chạy nữa nhé');
+        return;
+      }
+      penPoly = rawPts.slice();
+      penCenter = polyCenter(penPoly);
+      rawPts = [];
+      mode = 'play';
+      drawPen();
+      setBanner('Kéo hết thú thả vô chuồng! Cẩn thận tụi nó hay nhảy ra!');
+      setTimeout(function () { if (mode === 'play') setBanner(''); }, 2600);
+      spawnCritters();
+      return;
+    }
+    if (dragging) {
+      var c = dragging;
+      dragging = null;
+      if (pointInPoly(c.x, c.y, penPoly)) {
+        c.inPen = true;
+        c.escapeTimer = nextEscapeDelay();
+      } else {
+        c.inPen = false;
+      }
+      updateHUD();
+    }
+  }
+
+  function startJumpOut(c) {
+    c.inPen = false;
+    c.jumping = true;
+    c.jumpT = 0;
+    c.jumpSx = c.x;
+    c.jumpSy = c.y;
+    var dx = c.x - penCenter.x;
+    var dy = c.y - penCenter.y;
+    var len = Math.sqrt(dx * dx + dy * dy) || 1;
+    var ang = Math.atan2(dy / len, dx / len) + (Math.random() - 0.5) * 0.8;
+    var dist = 95 + Math.random() * 75;
+    var ex = c.x + Math.cos(ang) * dist;
+    var ey = c.y + Math.sin(ang) * dist;
+    // Keep pushing until outside pen
+    for (var s = 0; s < 6 && pointInPoly(ex, ey, penPoly); s++) {
+      dist += 45;
+      ex = c.x + Math.cos(ang) * dist;
+      ey = c.y + Math.sin(ang) * dist;
+    }
+    c.jumpEx = Math.max(28, Math.min(W - 28, ex));
+    c.jumpEy = Math.max(28, Math.min(H - 28, ey));
+    c.vx = Math.cos(ang) * c.speed * 1.15;
+    c.vy = Math.sin(ang) * c.speed * 1.15;
+  }
+
+  function renderCritter(c, isDrag, jumpArcY) {
+    var scale = isDrag ? 1.18 : (c.jumping ? 1.12 : 1);
+    var flip = c.facing < 0 ? -1 : 1;
+    var shake = (!isDrag && c.inPen && c.escapeTimer <= 1.1) ? Math.sin(Date.now() * 0.06) * 4 : 0;
+    var tx = (c.x + shake).toFixed(1);
+    var ty = (c.y - jumpArcY).toFixed(1);
+    var tr = 'translate3d(' + tx + 'px,' + ty + 'px,0) scale(' + (flip * scale) + ',' + scale + ')';
+    c.el.style.webkitTransform = tr;
+    c.el.style.transform = tr;
+
+    var cls = 'critter moving ' + (c.el.className.indexOf('santa') >= 0 ? 'santa ' : '');
+    if (c.inPen) cls += 'in-pen ';
+    if (!isDrag && c.inPen && c.escapeTimer <= 1.1) cls += 'warning ';
+    c.el.className = cls;
+  }
+
+  function tick(ts) {
+    if (!lastTs) lastTs = ts;
+    var dt = Math.min(0.05, (ts - lastTs) / 1000);
+    lastTs = ts;
+
+    if (mode === 'play' && penPoly) {
+      var inCount = 0;
+      for (var i = 0; i < critters.length; i++) {
+        var c = critters[i];
+        if (c === dragging) continue;
+
+        if (c.jumping) {
+          c.jumpT += dt / 0.48;
+          if (c.jumpT >= 1) {
+            c.jumping = false;
+            c.x = c.jumpEx;
+            c.y = c.jumpEy;
+            c.inPen = pointInPoly(c.x, c.y, penPoly);
+          } else {
+            var t = c.jumpT;
+            c.x = c.jumpSx + (c.jumpEx - c.jumpSx) * t;
+            c.y = c.jumpSy + (c.jumpEy - c.jumpSy) * t;
+            var arc = Math.sin(t * Math.PI) * 58;
+            c.facing = (c.jumpEx >= c.jumpSx) ? 1 : -1;
+            renderCritter(c, false, arc);
+            continue;
+          }
+        }
+
+        c.turnTimer -= dt;
+        if (c.turnTimer <= 0) {
+          c.turnTimer = 0.5 + Math.random() * 1.4;
+          var na = Math.atan2(c.vy, c.vx) + (Math.random() - 0.5) * 1.8;
+          var sp = c.inPen ? c.speed * 0.45 : c.speed;
+          c.vx = Math.cos(na) * sp;
+          c.vy = Math.sin(na) * sp;
+        }
+
+        var nx = c.x + c.vx * dt;
+        var ny = c.y + c.vy * dt;
+
+        if (nx < 26 || nx > W - 26) { c.vx = -c.vx; nx = Math.max(26, Math.min(W - 26, nx)); }
+        if (ny < 26 || ny > H - 26) { c.vy = -c.vy; ny = Math.max(26, Math.min(H - 26, ny)); }
+
+        if (c.inPen) {
+          if (!pointInPoly(nx, ny, penPoly)) {
+            // Bounce softly back toward pen center
+            var toCx = penCenter.x - c.x;
+            var toCy = penCenter.y - c.y;
+            var d = Math.sqrt(toCx * toCx + toCy * toCy) || 1;
+            c.vx = (toCx / d) * c.speed * 0.45;
+            c.vy = (toCy / d) * c.speed * 0.45;
+          } else {
+            c.x = nx;
+            c.y = ny;
+          }
+          c.escapeTimer -= dt;
+          if (c.escapeTimer <= 0) {
+            startJumpOut(c);
+          } else {
+            inCount++;
+          }
+        } else {
+          // Outside critters bounce away if they accidentally walk into pen
+          if (pointInPoly(nx, ny, penPoly)) {
+            c.vx = -c.vx;
+            c.vy = -c.vy;
+          } else {
+            c.x = nx;
+            c.y = ny;
+          }
+        }
+
+        if (Math.abs(c.vx) > 2) c.facing = c.vx >= 0 ? 1 : -1;
+        renderCritter(c, false, 0);
+      }
+
+      if (critters.length > 0 && inCount === critters.length) {
+        holdTime += dt;
+        var pct = Math.min(100, (holdTime / HOLD_GOAL) * 100);
+        holdBar.style.width = pct.toFixed(1) + '%';
+        if (holdTime >= HOLD_GOAL) {
+          mode = 'win';
+          if (level + 1 > bestLevel) {
+            bestLevel = level + 1;
+            try { localStorage.setItem('batthu_best', String(bestLevel)); } catch (e) {}
+          }
+          winTitle.textContent = 'Thắng Màn ' + level + '!';
+          winDesc.textContent = 'Màn ' + (level + 1) + ' sẽ có ' + levelCount(level + 1) + ' con thú nghịch hơn nữa!';
+          winModal.className = 'modal open';
+        }
+      } else {
+        if (holdTime > 0) {
+          holdTime = 0;
+          holdBar.style.width = '0%';
+        }
+      }
+      updateHUD();
+    }
+
+    requestAnimationFrame(tick);
+  }
+
+  function enterDrawMode() {
+    winModal.className = 'modal';
+    mode = 'draw';
+    penPoly = null;
+    rawPts = [];
+    dragging = null;
+    critters = [];
+    crittersLayer.innerHTML = '';
+    holdTime = 0;
+    holdBar.style.width = '0%';
+    drawPen();
+    setBanner('Dùng tay vẽ 1 vòng khép kín làm chuồng (hình gì cũng được)');
+    updateHUD();
+  }
+
+  stage.addEventListener('touchstart', onDown, false);
+  stage.addEventListener('touchmove', onMove, false);
+  stage.addEventListener('touchend', onUp, false);
+  stage.addEventListener('touchcancel', onUp, false);
+  stage.addEventListener('mousedown', onDown, false);
+  window.addEventListener('mousemove', onMove, false);
+  window.addEventListener('mouseup', onUp, false);
+
+  document.getElementById('btnRedraw').addEventListener('click', enterDrawMode, false);
+  document.getElementById('btnRestart').addEventListener('click', function () {
+    level = 1;
+    enterDrawMode();
+  }, false);
+  document.getElementById('btnNext').addEventListener('click', function () {
+    winModal.className = 'modal';
+    level++;
+    mode = 'play';
+    spawnCritters();
+  }, false);
+  document.getElementById('btnNextRedraw').addEventListener('click', function () {
+    level++;
+    enterDrawMode();
+  }, false);
+
+  window.addEventListener('resize', resize, false);
+  resize();
+  updateHUD();
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
