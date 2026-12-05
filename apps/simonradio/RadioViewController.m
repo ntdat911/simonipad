@@ -3,6 +3,7 @@
 #import <MediaPlayer/MediaPlayer.h>
 
 static NSString *const kFavoritesKey = @"simonradio_favorites_v1";
+static NSString *const kWorkerURLKey = @"simonradio_worker_url_v1";
 
 @interface RadioViewController () <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
 @property (strong, nonatomic) UISegmentedControl *tabs;
@@ -46,6 +47,7 @@ static NSString *const kFavoritesKey = @"simonradio_favorites_v1";
 	self.view.backgroundColor = [UIColor colorWithRed:0.973 green:0.973 blue:0.941 alpha:1.0];
 	self.currentIndex = -1;
 
+	self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Worker" style:UIBarButtonItemStylePlain target:self action:@selector(onConfigWorker)];
 	self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(onAddCustomURL)];
 
 	[self loadPresetsAndFavorites];
@@ -94,10 +96,14 @@ static NSString *const kFavoritesKey = @"simonradio_favorites_v1";
 	[self.view addSubview:self.tabs];
 
 	self.searchBar = [[UISearchBar alloc] init];
-	self.searchBar.placeholder = @"Tìm tên đài hoặc thể loại (lofi, bolero, piano...)";
+	self.searchBar.placeholder = @"Tìm bài hát, đài radio, hoặc dán link YouTube...";
+	self.searchBar.scopeButtonTitles = @[@"Bài hát (MP3)", @"YouTube", @"Radio"];
+	self.searchBar.showsScopeBar = YES;
+	self.searchBar.selectedScopeButtonIndex = 0;
 	self.searchBar.delegate = self;
 	self.searchBar.hidden = YES;
 	self.searchBar.barTintColor = barBg;
+	self.searchBar.tintColor = wood;
 	[self.view addSubview:self.searchBar];
 
 	self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
@@ -165,8 +171,8 @@ static NSString *const kFavoritesKey = @"simonradio_favorites_v1";
 	self.tabs.frame = CGRectMake(pad, 8.0, w - pad * 2, 32.0);
 	CGFloat yTop = 48.0;
 	if (!self.searchBar.hidden) {
-		self.searchBar.frame = CGRectMake(0, yTop, w, 44.0);
-		yTop += 44.0;
+		self.searchBar.frame = CGRectMake(0, yTop, w, 88.0);
+		yTop += 88.0;
 	}
 
 	CGFloat barH = 104.0;
@@ -216,13 +222,82 @@ static NSString *const kFavoritesKey = @"simonradio_favorites_v1";
 	}
 }
 
+- (NSString *)workerBaseURL {
+	NSString *u = [[NSUserDefaults standardUserDefaults] stringForKey:kWorkerURLKey];
+	if (!u) return @"";
+	u = [u stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+	while ([u hasSuffix:@"/"]) u = [u substringToIndex:u.length - 1];
+	return u;
+}
+
+- (void)onConfigWorker {
+	UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Cloudflare Worker URL" message:@"Nhập URL Worker 24/7 (vd: https://simonradio-proxy.xxx.workers.dev)" preferredStyle:UIAlertControllerStyleAlert];
+	[ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+		tf.placeholder = @"https://simonradio-proxy....workers.dev";
+		tf.text = [self workerBaseURL];
+		tf.keyboardType = UIKeyboardTypeURL;
+	}];
+	[ac addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+	[ac addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+		NSString *val = [ac.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+		[[NSUserDefaults standardUserDefaults] setObject:val forKey:kWorkerURLKey];
+		[[NSUserDefaults standardUserDefaults] synchronize];
+		self.statusLabel.text = val.length ? @"Đã lưu Worker URL" : @"Đã xóa Worker URL";
+	}]];
+	[self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)searchBar:(UISearchBar *)searchBar selectedScopeButtonIndexDidChange:(NSInteger)selectedScope {
+	if (searchBar.text.length > 0) [self searchBarSearchButtonClicked:searchBar];
+}
+
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
 	[searchBar resignFirstResponder];
 	NSString *q = [searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	if (q.length == 0) return;
-	NSString *enc = [q stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
-	NSString *url = [NSString stringWithFormat:@"http://de1.api.radio-browser.info/json/stations/byname/%@?limit=40&order=clickcount&reverse=true&hidebroken=true", enc];
-	[self fetchStationsFromURL:url forVN:NO];
+	NSInteger scope = searchBar.selectedScopeButtonIndex;
+
+	if (scope == 2) {
+		NSString *enc = [q stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]];
+		NSString *url = [NSString stringWithFormat:@"http://de1.api.radio-browser.info/json/stations/byname/%@?limit=40&order=clickcount&reverse=true&hidebroken=true", enc];
+		[self fetchStationsFromURL:url forVN:NO];
+		return;
+	}
+
+	NSString *base = [self workerBaseURL];
+	if (base.length < 8) {
+		self.statusLabel.text = @"Chưa cài Worker URL (bấm nút Worker góc trái)";
+		[self onConfigWorker];
+		return;
+	}
+	NSString *src = (scope == 1) ? @"yt" : @"audius";
+	NSString *encQ = [q stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+	NSString *url = [NSString stringWithFormat:@"%@/search?src=%@&q=%@", base, src, encQ];
+	[self fetchWorkerSearchURL:url];
+}
+
+- (void)fetchWorkerSearchURL:(NSString *)urlStr {
+	self.statusLabel.text = @"Đang tìm qua Worker...";
+	NSURL *url = [NSURL URLWithString:urlStr];
+	NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			if (err || !data) {
+				self.statusLabel.text = @"Lỗi kết nối Worker (kiểm tra URL/SSL)";
+				return;
+			}
+			id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+			if (![json isKindOfClass:[NSDictionary class]]) {
+				self.statusLabel.text = @"Phản hồi Worker không hợp lệ";
+				return;
+			}
+			NSArray *items = json[@"items"];
+			self.searchStations = [items isKindOfClass:[NSArray class]] ? items : @[];
+			if (self.tabs.selectedSegmentIndex == 2) self.activeList = self.searchStations;
+			self.statusLabel.text = [NSString stringWithFormat:@"Tìm thấy %lu kết quả", (unsigned long)self.searchStations.count];
+			[self.tableView reloadData];
+		});
+	}];
+	[task resume];
 }
 
 - (void)fetchStationsFromURL:(NSString *)urlStr forVN:(BOOL)isVN {
