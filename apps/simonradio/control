@@ -1,0 +1,9 @@
+Package: com.ntdat911.simonradio
+Name: SimonRadio
+Depends: firmware (>= 8.0)
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Nghe nhac & Radio truc tuyen chay nen tat man hinh cho iOS 8.4 (32-bit)
+Maintainer: ntdat911
+Author: ntdat911
+Section: Multimedia
