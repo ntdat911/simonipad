@@ -14,17 +14,33 @@ Description: Mini game giai do ve chuong bat thu cho iOS 8.4 (32-bit iPad)
 Author: ntdat911
 Name: Bat Thu Vo Chuong
 
+Package: com.ntdat911.ibookmusic
+Version: 1.0.0
+Architecture: iphoneos-arm
+Maintainer: ntdat911
+Installed-Size: 188
+Depends: mobilesubstrate, firmware (>= 8.0)
+Filename: debs/com.ntdat911.ibookmusic_1.0.0_iphoneos-arm.deb
+Size: 33638
+MD5sum: a62324e7e70880805c2cd1d2c9d341c6
+SHA1: 8d7c1276e6d788982ff4978ae503aca2a674213f
+SHA256: f85007415ab6f106d625e252cc4c2abd7b1d7e7584711d262c1e67aada8ef032
+Section: Tweaks
+Description: Background music player and PDF/EPUB TTS reader for iBooks on iOS 8.4
+Author: ntdat911
+Name: iBookMusic
+
 Package: com.ntdat911.simonradio
-Version: 1.1.2
+Version: 1.1.3
 Architecture: iphoneos-arm
 Maintainer: ntdat911
 Installed-Size: 236
 Depends: firmware (>= 8.0)
-Filename: debs/com.ntdat911.simonradio_1.1.2_iphoneos-arm.deb
-Size: 61990
-MD5sum: 7b398b410b119583eb065c10fe8a67fb
-SHA1: 20df99d605df8b03fff867ec19418f3e002f60cf
-SHA256: 9b161d3f49df4b239e618b634e47c0412a88fa310b515bf64c011dd95104d527
+Filename: debs/com.ntdat911.simonradio_1.1.3_iphoneos-arm.deb
+Size: 61956
+MD5sum: b7e2ed59f480b5798abbb91e304674bf
+SHA1: f30adfc57b81f421df027844144b800ab3982da4
+SHA256: 94474f74168758c008a090f97159781c9c5b00a56f6e15a46c2feb6eddb50435
 Section: Multimedia
 Description: Nghe nhac & Radio truc tuyen chay nen tat man hinh cho iOS 8.4 (32-bit)
 Author: ntdat911
