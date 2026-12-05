@@ -1,0 +1,9 @@
+Package: com.ntdat911.ibookmusic
+Name: iBookMusic
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Background music player and PDF/EPUB TTS reader for iBooks on iOS 8.4
+Maintainer: ntdat911
+Author: ntdat911
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 8.0)
