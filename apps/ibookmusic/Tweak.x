@@ -5,6 +5,7 @@
 #import <substrate.h>
 
 static NSString *const kMusicDir = @"/var/mobile/Media/iBookMusic";
+static NSString *const kTTSProxyBase = @"http://simonradio-proxy.simon-x-smg.workers.dev/proxy/tts.mp3?url=";
 static NSString *const kPrefTrack = @"iBookMusic_Track";
 static NSString *const kPrefVolume = @"iBookMusic_Volume";
 static NSString *const kPrefVoice = @"iBookMusic_Voice";
@@ -101,12 +102,61 @@ static NSString *normalizeSpeechText(NSString *raw) {
     return s.length > 0 ? s : nil;
 }
 
-@interface IBMController : NSObject <AVSpeechSynthesizerDelegate>
+static NSString *strictURLEncode(NSString *str) {
+    static NSCharacterSet *allowed = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        allowed = [NSCharacterSet characterSetWithCharactersInString:
+                   @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"];
+    });
+    return [str stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
+
+static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
+    NSMutableArray *chunks = [NSMutableArray array];
+    NSUInteger pos = 0;
+    NSUInteger total = text.length;
+    NSCharacterSet *punct = [NSCharacterSet characterSetWithCharactersInString:@".!?;:,"];
+    while (pos < total) {
+        NSUInteger rem = total - pos;
+        if (rem <= maxLen) {
+            NSString *part = [[text substringFromIndex:pos] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+            if (part.length > 0) [chunks addObject:part];
+            break;
+        }
+        NSRange window = NSMakeRange(pos, maxLen);
+        NSRange split = [text rangeOfCharacterFromSet:punct options:NSBackwardsSearch range:window];
+        NSUInteger cut;
+        if (split.location != NSNotFound && split.location > pos + 20) {
+            cut = split.location + 1;
+        } else {
+            NSRange sp = [text rangeOfString:@" " options:NSBackwardsSearch range:window];
+            cut = (sp.location != NSNotFound && sp.location > pos) ? sp.location : (pos + maxLen);
+        }
+        NSString *part = [[text substringWithRange:NSMakeRange(pos, cut - pos)]
+                          stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (part.length > 0) [chunks addObject:part];
+        pos = cut;
+        while (pos < total && [text characterAtIndex:pos] == ' ') pos++;
+    }
+    return chunks;
+}
+
+@interface IBMController : NSObject <AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate>
 @property (nonatomic, strong) UIView *pillView;
 @property (nonatomic, strong) UIButton *musicBtn;
 @property (nonatomic, strong) UIButton *readBtn;
 @property (nonatomic, strong) AVAudioPlayer *player;
 @property (nonatomic, strong) AVSpeechSynthesizer *synthesizer;
+@property (nonatomic, strong) AVAudioPlayer *ttsPlayer;
+@property (nonatomic, strong) NSArray *ttsChunks;
+@property (nonatomic, assign) NSUInteger ttsIndex;
+@property (nonatomic, assign) NSUInteger ttsSessionId;
+@property (nonatomic, assign) BOOL ttsActive;
+@property (nonatomic, assign) BOOL ttsPaused;
+@property (nonatomic, strong) NSData *prefetchedData;
+@property (nonatomic, assign) NSUInteger prefetchedIndex;
+@property (nonatomic, strong) NSURLSession *urlSession;
 @property (nonatomic, strong) NSTimer *fadeTimer;
 + (instancetype)shared;
 - (void)attachOverlay;
@@ -128,10 +178,14 @@ static NSString *normalizeSpeechText(NSString *raw) {
     if (self) {
         _synthesizer = [[AVSpeechSynthesizer alloc] init];
         _synthesizer.delegate = self;
+        NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 15.0;
+        _urlSession = [NSURLSession sessionWithConfiguration:cfg];
+
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         if (![ud objectForKey:kPrefVolume]) [ud setFloat:0.4f forKey:kPrefVolume];
         if (![ud objectForKey:kPrefVoice]) [ud setObject:@"vi-VN" forKey:kPrefVoice];
-        if (![ud objectForKey:kPrefRate]) [ud setFloat:0.25f forKey:kPrefRate];
+        if (![ud objectForKey:kPrefRate]) [ud setFloat:1.0f forKey:kPrefRate];
         [[NSFileManager defaultManager] createDirectoryAtPath:kMusicDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -268,7 +322,7 @@ static NSString *normalizeSpeechText(NSString *raw) {
     [self.musicBtn setTitleColor:(playing ? [UIColor colorWithRed:0.3 green:0.9 blue:0.4 alpha:1.0] : [UIColor whiteColor])
                         forState:UIControlStateNormal];
 
-    BOOL speaking = self.synthesizer.isSpeaking && !self.synthesizer.isPaused;
+    BOOL speaking = (self.synthesizer.isSpeaking && !self.synthesizer.isPaused) || (self.ttsActive && !self.ttsPaused);
     [self.readBtn setTitle:(speaking ? @"R*" : @"R") forState:UIControlStateNormal];
     [self.readBtn setTitleColor:(speaking ? [UIColor colorWithRed:0.35 green:0.75 blue:1.0 alpha:1.0] : [UIColor whiteColor])
                        forState:UIControlStateNormal];
@@ -407,8 +461,131 @@ static NSString *normalizeSpeechText(NSString *raw) {
     return nil;
 }
 
+#pragma mark - Vietnamese HTTP MP3 TTS (Google TTS via Worker HTTP proxy)
+
+- (NSURL *)ttsURLForChunk:(NSString *)chunk lang:(NSString *)tl {
+    NSString *gUrl = [NSString stringWithFormat:
+                      @"https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=%@&q=%@",
+                      tl, strictURLEncode(chunk)];
+    NSString *full = [kTTSProxyBase stringByAppendingString:strictURLEncode(gUrl)];
+    return [NSURL URLWithString:full];
+}
+
+- (void)fetchChunkAtIndex:(NSUInteger)idx session:(NSUInteger)sid completion:(void (^)(NSData *data))cb {
+    if (idx >= self.ttsChunks.count) {
+        if (cb) cb(nil);
+        return;
+    }
+    NSURL *url = [self ttsURLForChunk:self.ttsChunks[idx] lang:@"vi"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    [req setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (sid != self.ttsSessionId) return;
+            NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : 0;
+            if (!err && code == 200 && data.length > 100) {
+                if (cb) cb(data);
+            } else {
+                if (cb) cb(nil);
+            }
+        });
+    }];
+    [task resume];
+}
+
+- (void)playTTSData:(NSData *)data session:(NSUInteger)sid {
+    if (sid != self.ttsSessionId || !self.ttsActive) return;
+    if (!data) {
+        [self stopAllTTS];
+        [self showAlert:@"Loi doc tieng Viet" message:@"Can Wi-Fi de tai giong doc tieng Viet."];
+        return;
+    }
+    [self configureAudioSession];
+    NSError *err = nil;
+    self.ttsPlayer = [[AVAudioPlayer alloc] initWithData:data error:&err];
+    if (err || !self.ttsPlayer) {
+        [self stopAllTTS];
+        return;
+    }
+    self.ttsPlayer.delegate = self;
+    self.ttsPlayer.enableRate = YES;
+    float rate = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefRate];
+    if (rate < 0.7f || rate > 1.8f) rate = 1.0f;
+    self.ttsPlayer.rate = rate;
+    [self.ttsPlayer prepareToPlay];
+    if (!self.ttsPaused) {
+        [self.ttsPlayer play];
+    }
+    [self updateButtonStates];
+
+    // Prefetch next chunk while current plays
+    NSUInteger nextIdx = self.ttsIndex + 1;
+    if (nextIdx < self.ttsChunks.count) {
+        [self fetchChunkAtIndex:nextIdx session:sid completion:^(NSData *nextData) {
+            if (sid == self.ttsSessionId && nextData) {
+                self.prefetchedData = nextData;
+                self.prefetchedIndex = nextIdx;
+            }
+        }];
+    }
+}
+
+- (void)playNextHTTPChunk {
+    NSUInteger sid = self.ttsSessionId;
+    if (!self.ttsActive || self.ttsIndex >= self.ttsChunks.count) {
+        [self stopAllTTS];
+        return;
+    }
+    if (self.prefetchedData && self.prefetchedIndex == self.ttsIndex) {
+        NSData *cached = self.prefetchedData;
+        self.prefetchedData = nil;
+        [self playTTSData:cached session:sid];
+        return;
+    }
+    [self fetchChunkAtIndex:self.ttsIndex session:sid completion:^(NSData *data) {
+        [self playTTSData:data session:sid];
+    }];
+}
+
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+    if (player != self.ttsPlayer) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.ttsActive) return;
+        self.ttsIndex++;
+        [self playNextHTTPChunk];
+    });
+}
+
+- (void)stopAllTTS {
+    self.ttsSessionId++;
+    self.ttsActive = NO;
+    self.ttsPaused = NO;
+    [self.ttsPlayer stop];
+    self.ttsPlayer = nil;
+    self.ttsChunks = nil;
+    self.prefetchedData = nil;
+    if (self.synthesizer.isSpeaking) {
+        [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    }
+    [self updateButtonStates];
+}
+
 - (void)toggleRead {
     [self bumpAlpha];
+
+    if (self.ttsActive) {
+        if (self.ttsPaused) {
+            self.ttsPaused = NO;
+            [self configureAudioSession];
+            [self.ttsPlayer play];
+        } else {
+            self.ttsPaused = YES;
+            [self.ttsPlayer pause];
+        }
+        [self updateButtonStates];
+        return;
+    }
+
     if (self.synthesizer.isSpeaking) {
         if (self.synthesizer.isPaused) {
             [self configureAudioSession];
@@ -426,18 +603,26 @@ static NSString *normalizeSpeechText(NSString *raw) {
         return;
     }
 
-    [self configureAudioSession];
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSString *voiceCode = [ud stringForKey:kPrefVoice] ?: @"vi-VN";
-    float rate = [ud floatForKey:kPrefRate];
-    if (rate < AVSpeechUtteranceMinimumSpeechRate || rate > AVSpeechUtteranceMaximumSpeechRate) {
-        rate = 0.25f;
+    NSString *voiceCode = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefVoice] ?: @"vi-VN";
+    if ([voiceCode hasPrefix:@"vi"]) {
+        self.ttsSessionId++;
+        self.ttsChunks = splitIntoTTSChunks(text, 180);
+        self.ttsIndex = 0;
+        self.prefetchedData = nil;
+        self.ttsActive = YES;
+        self.ttsPaused = NO;
+        [self updateButtonStates];
+        [self playNextHTTPChunk];
+        return;
     }
 
+    [self configureAudioSession];
     AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
     AVSpeechSynthesisVoice *voice = [AVSpeechSynthesisVoice voiceWithLanguage:voiceCode];
     if (voice) utt.voice = voice;
-    utt.rate = rate;
+    float mult = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefRate];
+    if (mult < 0.7f || mult > 1.8f) mult = 1.0f;
+    utt.rate = MIN(AVSpeechUtteranceMaximumSpeechRate, MAX(AVSpeechUtteranceMinimumSpeechRate, 0.25f * mult));
     [self.synthesizer speakUtterance:utt];
     [self updateButtonStates];
 }
@@ -448,23 +633,23 @@ static NSString *normalizeSpeechText(NSString *raw) {
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Doc sach (TTS)"
                                                                 message:@"Chon toc do / giong doc"
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
-    if (self.synthesizer.isSpeaking) {
+    if (self.synthesizer.isSpeaking || self.ttsActive) {
         [ac addAction:[UIAlertAction actionWithTitle:@"Dung doc han" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-            [self updateButtonStates];
+            [self stopAllTTS];
         }]];
     }
-    [ac addAction:[UIAlertAction actionWithTitle:@"Giong Tieng Viet (vi-VN)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [ac addAction:[UIAlertAction actionWithTitle:@"Tieng Viet (Online - Chuan)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [[NSUserDefaults standardUserDefaults] setObject:@"vi-VN" forKey:kPrefVoice];
     }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Giong Tieng Anh (en-US)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [ac addAction:[UIAlertAction actionWithTitle:@"Tieng Anh (Offline en-US)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [[NSUserDefaults standardUserDefaults] setObject:@"en-US" forKey:kPrefVoice];
     }]];
-    NSDictionary *rates = @{ @"Cham (0.15)": @0.15f, @"Vua (0.25)": @0.25f, @"Nhanh (0.40)": @0.40f, @"Rat nhanh (0.50)": @0.50f };
-    for (NSString *k in @[ @"Cham (0.15)", @"Vua (0.25)", @"Nhanh (0.40)", @"Rat nhanh (0.50)" ]) {
+    NSDictionary *rates = @{ @"Cham (0.85x)": @0.85f, @"Vua (1.0x)": @1.0f, @"Nhanh (1.25x)": @1.25f, @"Rat nhanh (1.5x)": @1.5f };
+    for (NSString *k in @[ @"Cham (0.85x)", @"Vua (1.0x)", @"Nhanh (1.25x)", @"Rat nhanh (1.5x)" ]) {
         NSNumber *val = rates[k];
         [ac addAction:[UIAlertAction actionWithTitle:k style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [[NSUserDefaults standardUserDefaults] setFloat:val.floatValue forKey:kPrefRate];
+            if (self.ttsPlayer) self.ttsPlayer.rate = val.floatValue;
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
@@ -477,7 +662,7 @@ static NSString *normalizeSpeechText(NSString *raw) {
     });
 }
 
-- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechSynthesizer *)utterance {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateButtonStates];
     });
