@@ -223,11 +223,32 @@ static NSString *const kWorkerURLKey = @"simonradio_worker_url_v1";
 }
 
 - (NSString *)workerBaseURL {
+	NSString *def = @"http://simonradio-proxy.simon-x-smg.workers.dev";
 	NSString *u = [[NSUserDefaults standardUserDefaults] stringForKey:kWorkerURLKey];
-	if (!u || u.length == 0) return @"https://simonradio-proxy.simon-x-smg.workers.dev";
+	if (!u || u.length == 0) return def;
 	u = [u stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 	while ([u hasSuffix:@"/"]) u = [u substringToIndex:u.length - 1];
-	return u.length ? u : @"https://simonradio-proxy.simon-x-smg.workers.dev";
+	if (u.length == 0) return def;
+	// iOS 8.4 lacks modern Cloudflare TLS ciphers; force plain HTTP on workers.dev
+	if ([u hasPrefix:@"https://"] && [u rangeOfString:@".workers.dev"].location != NSNotFound) {
+		u = [@"http://" stringByAppendingString:[u substringFromIndex:8]];
+	}
+	return u;
+}
+
+- (NSString *)playableURLStringForRaw:(NSString *)raw {
+	if (!raw || raw.length == 0) return raw;
+	if ([raw hasPrefix:@"https://"]) {
+		NSString *base = [self workerBaseURL];
+		if (base.length >= 8) {
+			NSString *ext = ([raw.lowercaseString rangeOfString:@".m3u8"].location != NSNotFound) ? @"m3u8" : @"mp3";
+			NSString *enc = [raw stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+			enc = [enc stringByReplacingOccurrencesOfString:@"&" withString:@"%26"];
+			enc = [enc stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+			return [NSString stringWithFormat:@"%@/proxy/stream.%@?url=%@", base, ext, enc];
+		}
+	}
+	return raw;
 }
 
 - (void)onConfigWorker {
@@ -394,7 +415,8 @@ static NSString *const kWorkerURLKey = @"simonradio_worker_url_v1";
 
 - (void)playStation:(NSDictionary *)station {
 	if (!station) return;
-	NSURL *url = [NSURL URLWithString:station[@"url"]];
+	NSString *playStr = [self playableURLStringForRaw:station[@"url"]];
+	NSURL *url = [NSURL URLWithString:playStr];
 	if (!url) {
 		self.statusLabel.text = @"URL không hợp lệ";
 		return;
@@ -434,7 +456,8 @@ static NSString *const kWorkerURLKey = @"simonradio_worker_url_v1";
 				self.statusLabel.text = @"Đang phát (tắt màn hình chạy nền)";
 				[self updateNowPlayingInfo];
 			} else if (self.observedItem.status == AVPlayerItemStatusFailed) {
-				self.statusLabel.text = @"Lỗi stream (đài này có thể lỗi SSL/chết link)";
+				NSError *err = self.observedItem.error;
+				self.statusLabel.text = err ? [NSString stringWithFormat:@"Lỗi (%ld): %@", (long)err.code, err.localizedDescription] : @"Lỗi stream (không đọc được luồng)";
 				self.isPlaying = NO;
 				[self.playBtn setTitle:@"Phát" forState:UIControlStateNormal];
 				[self updateNowPlayingInfo];
