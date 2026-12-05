@@ -6,10 +6,13 @@
 
 static NSString *const kMusicDir = @"/var/mobile/Media/iBookMusic";
 static NSString *const kTTSProxyBase = @"http://simonradio-proxy.simon-x-smg.workers.dev/proxy/tts.mp3?url=";
+static NSString *const kVivibeWorkerBase = @"http://simon-vivibe-tts.simon-x-smg.workers.dev/tts.mp3";
 static NSString *const kPrefTrack = @"iBookMusic_Track";
 static NSString *const kPrefVolume = @"iBookMusic_Volume";
 static NSString *const kPrefVoice = @"iBookMusic_Voice";
 static NSString *const kPrefRate = @"iBookMusic_Rate";
+static NSString *const kPrefApiKey = @"iBookMusic_VivibeKey";
+static NSString *const kPrefVivibeVoice = @"iBookMusic_VivibeVoice";
 
 // Private CoreGraphics PDF text symbols present in iOS 8-10 CoreGraphics.framework
 typedef const void *CGPDFTextStringRef;
@@ -186,6 +189,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         if (![ud objectForKey:kPrefVolume]) [ud setFloat:0.4f forKey:kPrefVolume];
         if (![ud objectForKey:kPrefVoice]) [ud setObject:@"vi-VN" forKey:kPrefVoice];
         if (![ud objectForKey:kPrefRate]) [ud setFloat:1.0f forKey:kPrefRate];
+        if (![ud objectForKey:kPrefVivibeVoice]) [ud setObject:@"my_review" forKey:kPrefVivibeVoice];
         [[NSFileManager defaultManager] createDirectoryAtPath:kMusicDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -464,6 +468,14 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 #pragma mark - Vietnamese HTTP MP3 TTS (Google TTS via Worker HTTP proxy)
 
 - (NSURL *)ttsURLForChunk:(NSString *)chunk lang:(NSString *)tl {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *apiKey = [[ud stringForKey:kPrefApiKey] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (apiKey.length > 0 && [tl isEqualToString:@"vi"]) {
+        NSString *v = [ud stringForKey:kPrefVivibeVoice] ?: @"my_review";
+        NSString *full = [NSString stringWithFormat:@"%@?q=%@&voice=%@&speed=0.9&key=%@",
+                          kVivibeWorkerBase, strictURLEncode(chunk), strictURLEncode(v), strictURLEncode(apiKey)];
+        return [NSURL URLWithString:full];
+    }
     NSString *gUrl = [NSString stringWithFormat:
                       @"https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=%@&q=%@",
                       tl, strictURLEncode(chunk)];
@@ -606,7 +618,9 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     NSString *voiceCode = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefVoice] ?: @"vi-VN";
     if ([voiceCode hasPrefix:@"vi"]) {
         self.ttsSessionId++;
-        self.ttsChunks = splitIntoTTSChunks(text, 180);
+        NSString *apiKey = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefApiKey];
+        NSUInteger chunkMax = (apiKey.length > 0) ? 280 : 180;
+        self.ttsChunks = splitIntoTTSChunks(text, chunkMax);
         self.ttsIndex = 0;
         self.prefetchedData = nil;
         self.ttsActive = YES;
@@ -638,8 +652,14 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
             [self stopAllTTS];
         }]];
     }
-    [ac addAction:[UIAlertAction actionWithTitle:@"Tieng Viet (Online - Chuan)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+    [ac addAction:[UIAlertAction actionWithTitle:@"Tieng Viet (Vivibe / Online)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [[NSUserDefaults standardUserDefaults] setObject:@"vi-VN" forKey:kPrefVoice];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Nhap API Key Vivibe..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self promptVivibeApiKey];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Chon giong Vivibe..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self showVivibeVoicePicker];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Tieng Anh (Offline en-US)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [[NSUserDefaults standardUserDefaults] setObject:@"en-US" forKey:kPrefVoice];
@@ -650,6 +670,49 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         [ac addAction:[UIAlertAction actionWithTitle:k style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [[NSUserDefaults standardUserDefaults] setFloat:val.floatValue forKey:kPrefRate];
             if (self.ttsPlayer) self.ttsPlayer.rate = val.floatValue;
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentSheet:ac fromView:self.readBtn];
+}
+
+- (void)promptVivibeApiKey {
+    UIViewController *vc = [self topViewController];
+    if (!vc) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Vivibe API Key"
+                                                                message:@"Dan API Key cua simon-vivibe-tts (de trong de dung Google TTS)"
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"sk-simon-...";
+        tf.text = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefApiKey] ?: @"";
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Luu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *val = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        [[NSUserDefaults standardUserDefaults] setObject:val forKey:kPrefApiKey];
+        [[NSUserDefaults standardUserDefaults] setObject:@"vi-VN" forKey:kPrefVoice];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)showVivibeVoicePicker {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Giong Vivibe"
+                                                                message:@"Can nhap API Key truoc"
+                                                         preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *items = @[
+        @[ @"My Review (cham)", @"my_review" ],
+        @[ @"Hoai Nam (sach noi)", @"hoai_nam" ],
+        @[ @"An Nhien (nu am)", @"an_nhien" ],
+        @[ @"Hung Dung (nam)", @"hung_dung" ],
+        @[ @"Chi Mai (Ha Noi)", @"chi_mai" ],
+        @[ @"Quoc Khanh", @"quoc_khanh" ]
+    ];
+    for (NSArray *pair in items) {
+        [ac addAction:[UIAlertAction actionWithTitle:pair[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [[NSUserDefaults standardUserDefaults] setObject:pair[1] forKey:kPrefVivibeVoice];
+            [[NSUserDefaults standardUserDefaults] setObject:@"vi-VN" forKey:kPrefVoice];
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
