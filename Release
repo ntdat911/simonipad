@@ -1,0 +1,25 @@
+Architectures: iphoneos-arm
+Codename: ios
+Components: main
+Date: Sat, 05 Dec 2026 15:47:03 +0000
+Description: Simon iPad 32-bit Cydia Repository (iOS 8.4)
+Label: Simon iPad
+Origin: Simon iPad Repo
+Suite: stable
+Version: 1.0
+MD5Sum:
+ d37d543ee3f9f65de3342a5a25b064fe              502 Packages
+ 973d18770dc1e447234e7edff27c355e              411 Packages.bz2
+ 49d6795cb64709adaeadb6fbc8a10e71              379 Packages.gz
+SHA1:
+ cd31e32afd18cb3c512d3b8131b16b6f1125dc92              502 Packages
+ 445cf21750d6cadd21ecb9e1802b8fde911503ee              411 Packages.bz2
+ 4c71bfb69384db20a01b07be0cfa9b2c6210a8bf              379 Packages.gz
+SHA256:
+ f2b7529a64fff5b8610eaea3f1e8818cf990e48a8271d5da9c60144f1b774160              502 Packages
+ d2bd9b348a465435b1b9728652fa576ab3acfc168700369d1b0a47d797eb2592              411 Packages.bz2
+ 3e570b56aa13e4b909f3ca1cb0702ead5c0b372f8d21a91510c4b2c775412192              379 Packages.gz
+SHA512:
+ 7b9aa8353c2b63d97a132cd500f3ab2509a904a0731ec245855656d61bef29b24a72d7d8afffe824977c0b829eac014b1a07d3f0dd3618cf6290b28d26f570bd              502 Packages
+ 39de51bfc33b308c6c08cfcd3659b741239ead831f14be0e492d41a62ef65dcd5284b3ab231d04b932dae07790b290e58c499ae0e062dcd106c3c7813703d5fb              411 Packages.bz2
+ d3197d7cae8e3e8e0a570031db937f7f1c34e35d7832f52538fd96f149c824f7d0ea9fbafbed0a46dadf7cf39ca83e4167dfede3d29e7bbd8e25bf02aedc0970              379 Packages.gz

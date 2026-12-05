@@ -1,0 +1,16 @@
+Package: com.ntdat911.batthu
+Version: 1.0.0
+Architecture: iphoneos-arm
+Maintainer: ntdat911
+Installed-Size: 200
+Depends: firmware (>= 8.0)
+Filename: debs/com.ntdat911.batthu_1.0.0_iphoneos-arm.deb
+Size: 23938
+MD5sum: 5f579003b21518317f171be91ebd8a27
+SHA1: 09524cf402e59cf5dd8ece4756adf8b03a331518
+SHA256: b7fed0d56a14f77ac25a72f3d701b5cd71cff13ddd7614bdc92e1499e1972447
+Section: Games
+Description: Mini game giai do ve chuong bat thu cho iOS 8.4 (32-bit iPad)
+Author: ntdat911
+Name: Bat Thu Vo Chuong
+
