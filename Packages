@@ -15,16 +15,16 @@ Author: ntdat911
 Name: Bat Thu Vo Chuong
 
 Package: com.ntdat911.simonradio
-Version: 1.0.0
+Version: 1.1.0
 Architecture: iphoneos-arm
 Maintainer: ntdat911
 Installed-Size: 236
 Depends: firmware (>= 8.0)
-Filename: debs/com.ntdat911.simonradio_1.0.0_iphoneos-arm.deb
-Size: 55892
-MD5sum: 246ef8a59c5fccf63fe26bf41bbc8a55
-SHA1: f35e1dea9f184a78e49e9c863efde73784a3bd56
-SHA256: b3c6c12bd0bafa58abe68c58b1c0fc73335f135bba07c6243d295f8807a001a9
+Filename: debs/com.ntdat911.simonradio_1.1.0_iphoneos-arm.deb
+Size: 60502
+MD5sum: b9ec35b41f722cd4b7a1ef1fbadbb458
+SHA1: 7a605daafb8528661dd0446737fac74718cb85c0
+SHA256: dbac0484258f6926f3e748614d48a667c9f7b50dc3bbef4df9304e62f28b479b
 Section: Multimedia
 Description: Nghe nhac & Radio truc tuyen chay nen tat man hinh cho iOS 8.4 (32-bit)
 Author: ntdat911
