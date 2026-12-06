@@ -46,6 +46,22 @@ Description: Background music player and PDF/EPUB TTS reader for iBooks on iOS 8
 Author: ntdat911
 Name: iBookMusic
 
+Package: com.ntdat911.simonmouse
+Version: 1.0.0
+Architecture: iphoneos-arm
+Maintainer: ntdat911
+Installed-Size: 160
+Depends: firmware (>= 8.0), mobilesubstrate
+Filename: debs/com.ntdat911.simonmouse_1.0.0_iphoneos-arm.deb
+Size: 15354
+MD5sum: c94d6c3e1881d50b4c4d55780cd4e951
+SHA1: 95e199fff85e84283322d51237cfda1cafc0235c
+SHA256: 58fac2dfc1e0347fd5651f7537c31861d2f4104c91900e6885a95fa147a820c9
+Section: Tweaks
+Description: Native Bluetooth BLE/Classic mouse cursor & touch injection for iOS 8.4 (no BTstack needed)
+Author: ntdat911
+Name: SimonMouse
+
 Package: com.ntdat911.simonradio
 Version: 1.1.3
 Architecture: iphoneos-arm
