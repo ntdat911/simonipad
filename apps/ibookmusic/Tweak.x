@@ -1,19 +1,24 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <dlfcn.h>
 #import <substrate.h>
 
 static NSString *const kMusicDir = @"/var/mobile/Media/iBookMusic";
+static NSString *const kProgressFile = @"/var/mobile/Media/iBookMusic/reading_progress.json";
+static NSString *const kRadioProxyBase = @"http://simonradio-proxy.simon-x-smg.workers.dev";
 static NSString *const kTTSProxyBase = @"http://simonradio-proxy.simon-x-smg.workers.dev/proxy/tts.mp3?url=";
 static NSString *const kVivibeWorkerBase = @"http://simon-vivibe-tts.simon-x-smg.workers.dev/tts.mp3";
+
 static NSString *const kPrefTrack = @"iBookMusic_Track";
+static NSString *const kPrefStreamURL = @"iBookMusic_StreamURL";
+static NSString *const kPrefStreamTitle = @"iBookMusic_StreamTitle";
 static NSString *const kPrefVolume = @"iBookMusic_Volume";
 static NSString *const kPrefRate = @"iBookMusic_Rate";
 static NSString *const kPrefApiKey = @"iBookMusic_VivibeKey";
 static NSString *const kPrefVivibeVoice = @"iBookMusic_VivibeVoice";
-static NSString *const kPrefAutoPage = @"iBookMusic_AutoPage";       // YES: lat trang la doc trang do
-static NSString *const kPrefBookmarks = @"iBookMusic_Bookmarks";     // NSDictionary<textKey, @(chunkIndex)>
+static NSString *const kPrefAutoPage = @"iBookMusic_AutoPage";
 
 // Private CoreGraphics PDF text symbols present in iOS 8-10 CoreGraphics.framework
 typedef const void *CGPDFTextStringRef;
@@ -26,14 +31,77 @@ static id gPDFLock = nil;
 static CGPDFPageRef gLastPDFPage = NULL;
 static size_t gLastPDFPageNumber = 0;
 
+static BOOL isAppleIDSignInPopup(NSString *title, NSString *msg) {
+    NSString *combined = [[NSString stringWithFormat:@"%@ %@", title ?: @"", msg ?: @""] lowercaseString];
+    if (combined.length < 4) return NO;
+    // Never block our own iBookMusic alerts
+    if ([combined rangeOfString:@"ibookmusic"].location != NSNotFound ||
+        [combined rangeOfString:@"vivibe"].location != NSNotFound ||
+        [combined rangeOfString:@"youtube"].location != NSNotFound) {
+        return NO;
+    }
+    NSArray *strong = @[
+        @"itunes store",
+        @"apple id",
+        @"id apple",
+        @"sign in to itunes",
+        @"sign in to ibooks",
+        @"đăng nhập vào itunes",
+        @"đăng nhập itunes",
+        @"đăng nhập vào ibooks",
+        @"đăng nhập icloud",
+        @"sign in to icloud"
+    ];
+    for (NSString *kw in strong) {
+        if ([combined rangeOfString:kw].location != NSNotFound) return YES;
+    }
+    BOOL hasSignIn = ([combined rangeOfString:@"sign in"].location != NSNotFound ||
+                      [combined rangeOfString:@"đăng nhập"].location != NSNotFound);
+    BOOL hasAccount = ([combined rangeOfString:@"password"].location != NSNotFound ||
+                       [combined rangeOfString:@"mật khẩu"].location != NSNotFound ||
+                       [combined rangeOfString:@"icloud"].location != NSNotFound ||
+                       [combined rangeOfString:@"store"].location != NSNotFound);
+    return (hasSignIn && hasAccount);
+}
+
+%hook UIAlertView
+- (void)show {
+    if (isAppleIDSignInPopup(self.title, self.message)) {
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook UIViewController
+- (void)presentViewController:(UIViewController *)vc animated:(BOOL)flag completion:(void (^)(void))completion {
+    if ([vc isKindOfClass:[UIAlertController class]]) {
+        UIAlertController *ac = (UIAlertController *)vc;
+        if (isAppleIDSignInPopup(ac.title, ac.message)) {
+            if (completion) completion();
+            return;
+        }
+    }
+    %orig;
+}
+%end
+
 @interface IBMController : NSObject <AVAudioPlayerDelegate>
 @property (nonatomic, strong) UIView *pillView;
 @property (nonatomic, strong) UIButton *musicBtn;
 @property (nonatomic, strong) UIButton *readBtn;
 @property (nonatomic, strong) AVAudioPlayer *player;
+@property (nonatomic, strong) AVPlayer *streamPlayer;
+@property (nonatomic, assign) BOOL streamPlaying;
+@property (nonatomic, copy) NSString *currentStreamTitle;
 @property (nonatomic, strong) AVAudioPlayer *ttsPlayer;
 @property (nonatomic, strong) NSArray *ttsChunks;
 @property (nonatomic, copy) NSString *currentTextKey;
+@property (nonatomic, copy) NSString *currentBookId;
+@property (nonatomic, copy) NSString *currentBookTitle;
+@property (nonatomic, copy) NSString *currentChapter;
+@property (nonatomic, assign) NSUInteger currentPage;
+@property (nonatomic, assign) NSUInteger currentTotalPages;
 @property (nonatomic, assign) NSUInteger ttsIndex;
 @property (nonatomic, assign) NSUInteger ttsSessionId;
 @property (nonatomic, assign) BOOL ttsActive;
@@ -117,6 +185,39 @@ static NSString *extractTextFromPDFPage(CGPDFPageRef page) {
     return result;
 }
 
+static NSString *extractPDFTitle(CGPDFPageRef page) {
+    if (!page) return nil;
+    CGPDFDocumentRef doc = CGPDFPageGetDocument(page);
+    if (!doc) return nil;
+    CGPDFDictionaryRef info = CGPDFDocumentGetInfo(doc);
+    if (!info) return nil;
+    CGPDFStringRef pdfTitle = NULL;
+    if (CGPDFDictionaryGetString(info, "Title", &pdfTitle) && pdfTitle) {
+        NSString *t = (__bridge_transfer NSString *)CGPDFStringCopyTextString(pdfTitle);
+        t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length > 0) return t;
+    }
+    return nil;
+}
+
+static NSString *detectChapterFromRawText(NSString *rawText) {
+    if (rawText.length == 0) return nil;
+    NSArray *lines = [rawText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSUInteger limit = MIN((NSUInteger)18, lines.count);
+    NSArray *prefixes = @[ @"chương", @"chuong", @"phần", @"phan", @"chapter", @"part ", @"bài ", @"bai ", @"mục ", @"muc " ];
+    for (NSUInteger i = 0; i < limit; i++) {
+        NSString *line = [lines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (line.length < 3 || line.length > 90) continue;
+        NSString *low = [line lowercaseString];
+        for (NSString *p in prefixes) {
+            if ([low hasPrefix:p]) {
+                return line;
+            }
+        }
+    }
+    return nil;
+}
+
 static void collectWebViews(UIView *root, NSMutableArray *outArr) {
     if (!root || root.hidden || root.alpha < 0.05) return;
     if ([root isKindOfClass:[UIWebView class]]) {
@@ -128,6 +229,20 @@ static void collectWebViews(UIView *root, NSMutableArray *outArr) {
     for (UIView *sub in root.subviews) {
         collectWebViews(sub, outArr);
     }
+}
+
+static NSString *findNavBarTitle(UIView *root) {
+    if (!root) return nil;
+    if ([root isKindOfClass:[UINavigationBar class]]) {
+        UINavigationBar *nb = (UINavigationBar *)root;
+        NSString *t = [nb.topItem.title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length > 1) return t;
+    }
+    for (UIView *sub in root.subviews) {
+        NSString *found = findNavBarTitle(sub);
+        if (found) return found;
+    }
+    return nil;
 }
 
 static NSString *normalizeSpeechText(NSString *raw) {
@@ -155,6 +270,22 @@ static NSString *strictURLEncode(NSString *str) {
                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"];
     });
     return [str stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
+}
+
+static NSString *extractYouTubeVideoId(NSString *input) {
+    if (!input) return nil;
+    NSString *s = [input stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 11) {
+        NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"] invertedSet];
+        if ([s rangeOfCharacterFromSet:bad].location == NSNotFound) return s;
+    }
+    NSError *err = nil;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(?:v=|youtu\\.be/|shorts/|embed/)([A-Za-z0-9_-]{11})" options:0 error:&err];
+    NSTextCheckingResult *m = [re firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    if (m && m.numberOfRanges > 1) {
+        return [s substringWithRange:[m rangeAtIndex:1]];
+    }
+    return nil;
 }
 
 static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
@@ -214,6 +345,11 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
                                   withIntermediateDirectories:YES
                                                    attributes:nil
                                                         error:nil];
+
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(streamDidFinish:)
+                                                     name:AVPlayerItemDidPlayToEndTimeNotification
+                                                   object:nil];
     }
     return self;
 }
@@ -341,7 +477,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 }
 
 - (void)updateButtonStates {
-    BOOL playing = self.player.isPlaying;
+    BOOL playing = self.player.isPlaying || self.streamPlaying;
     [self.musicBtn setTitle:(playing ? @"M*" : @"M") forState:UIControlStateNormal];
     [self.musicBtn setTitleColor:(playing ? [UIColor colorWithRed:0.3 green:0.9 blue:0.4 alpha:1.0] : [UIColor whiteColor])
                         forState:UIControlStateNormal];
@@ -352,38 +488,121 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
                        forState:UIControlStateNormal];
 }
 
-#pragma mark - Bookmarks (Resume from last stopped sentence)
+#pragma mark - Per-Book Persistent Progress (reading_progress.json)
 
-- (void)saveBookmarkForKey:(NSString *)key index:(NSUInteger)idx {
-    if (key.length == 0) return;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *bm = [[ud dictionaryForKey:kPrefBookmarks] mutableCopy] ?: [NSMutableDictionary dictionary];
-    // ponytail: keep up to 30 page bookmarks in NSUserDefaults; move to file if tracking hundreds of books
-    if (bm.count > 30 && !bm[key]) {
-        [bm removeObjectForKey:bm.allKeys.firstObject];
+- (NSMutableDictionary *)loadProgressStore {
+    NSData *data = [NSData dataWithContentsOfFile:kProgressFile];
+    if (data) {
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+        if ([obj isKindOfClass:[NSMutableDictionary class]]) {
+            if (![obj[@"books"] isKindOfClass:[NSMutableDictionary class]]) obj[@"books"] = [NSMutableDictionary dictionary];
+            if (![obj[@"pageBookmarks"] isKindOfClass:[NSMutableDictionary class]]) obj[@"pageBookmarks"] = [NSMutableDictionary dictionary];
+            return obj;
+        }
     }
-    bm[key] = @(idx);
-    [ud setObject:bm forKey:kPrefBookmarks];
+    return [NSMutableDictionary dictionaryWithDictionary:@{
+        @"books": [NSMutableDictionary dictionary],
+        @"pageBookmarks": [NSMutableDictionary dictionary]
+    }];
+}
+
+- (void)saveProgressStore:(NSDictionary *)store {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:store options:NSJSONWritingPrettyPrinted error:nil];
+    if (data) {
+        [data writeToFile:kProgressFile atomically:YES];
+    }
+}
+
+- (void)saveCurrentBookProgress {
+    if (self.currentTextKey.length == 0) return;
+    NSMutableDictionary *store = [self loadProgressStore];
+    NSMutableDictionary *pageBm = store[@"pageBookmarks"];
+    pageBm[self.currentTextKey] = @(self.ttsIndex);
+
+    if (self.currentBookId.length > 0) {
+        NSMutableDictionary *books = store[@"books"];
+        NSDictionary *prev = books[self.currentBookId];
+        NSString *chap = self.currentChapter.length > 0 ? self.currentChapter : (prev[@"chapter"] ?: @"");
+        books[self.currentBookId] = @{
+            @"title": self.currentBookTitle ?: @"Sach khong ten",
+            @"page": @(self.currentPage),
+            @"totalPages": @(self.currentTotalPages),
+            @"chapter": chap,
+            @"chunkIndex": @(self.ttsIndex),
+            @"totalChunks": @(self.ttsChunks.count),
+            @"textKey": self.currentTextKey,
+            @"updatedAt": @((long)[[NSDate date] timeIntervalSince1970])
+        };
+    }
+    [self saveProgressStore:store];
 }
 
 - (NSUInteger)savedBookmarkForKey:(NSString *)key {
     if (key.length == 0) return 0;
-    NSDictionary *bm = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefBookmarks];
-    NSNumber *n = bm[key];
+    NSDictionary *store = [self loadProgressStore];
+    NSNumber *n = store[@"pageBookmarks"][key];
     return n ? n.unsignedIntegerValue : 0;
 }
 
 - (void)clearBookmarkForKey:(NSString *)key {
     if (key.length == 0) return;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    NSMutableDictionary *bm = [[ud dictionaryForKey:kPrefBookmarks] mutableCopy];
-    if (bm && bm[key]) {
-        [bm removeObjectForKey:key];
-        [ud setObject:bm forKey:kPrefBookmarks];
+    NSMutableDictionary *store = [self loadProgressStore];
+    NSMutableDictionary *pageBm = store[@"pageBookmarks"];
+    if (pageBm[key]) {
+        [pageBm removeObjectForKey:key];
+        [self saveProgressStore:store];
     }
 }
 
-#pragma mark - Background Music
+- (void)showReadingHistory {
+    NSDictionary *store = [self loadProgressStore];
+    NSDictionary *books = store[@"books"];
+    if (books.count == 0) {
+        [self showAlert:@"Lich su doc sach" message:@"Chua co sach nao duoc luu. Bam nut R khi mo sach de bat dau luu tien do."];
+        return;
+    }
+
+    NSArray *sorted = [books.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"updatedAt"] compare:a[@"updatedAt"]];
+    }];
+
+    NSMutableString *msg = [NSMutableString string];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"dd/MM HH:mm";
+    for (NSDictionary *b in sorted) {
+        NSString *title = b[@"title"] ?: @"Sach";
+        NSUInteger page = [b[@"page"] unsignedIntegerValue];
+        NSUInteger totalP = [b[@"totalPages"] unsignedIntegerValue];
+        NSString *chap = b[@"chapter"] ?: @"";
+        NSUInteger cIdx = [b[@"chunkIndex"] unsignedIntegerValue] + 1;
+        NSUInteger cTot = MAX((NSUInteger)1, [b[@"totalChunks"] unsignedIntegerValue]);
+        NSDate *dt = [NSDate dateWithTimeIntervalSince1970:[b[@"updatedAt"] doubleValue]];
+
+        [msg appendFormat:@"- %@\n", title];
+        if (totalP > 0) {
+            [msg appendFormat:@"  Trang %lu/%lu", (unsigned long)page, (unsigned long)totalP];
+        } else {
+            [msg appendString:@"  EPUB"];
+        }
+        if (chap.length > 0) {
+            [msg appendFormat:@" | %@", chap];
+        }
+        [msg appendFormat:@" | Cau %lu/%lu (%@)\n", (unsigned long)MIN(cIdx, cTot), (unsigned long)cTot, [df stringFromDate:dt]];
+    }
+
+    UIViewController *vc = [self topViewController];
+    if (!vc) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Lich su doc sach"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Xoa lich su" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [self saveProgressStore:@{ @"books": @{}, @"pageBookmarks": @{} }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+#pragma mark - Background Music (Local + YouTube / Online Stream)
 
 - (NSArray *)musicFiles {
     NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:kMusicDir error:nil];
@@ -418,8 +637,21 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [vc presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)stopAllMusic {
+    [self.player stop];
+    self.player = nil;
+    [self.streamPlayer pause];
+    self.streamPlayer = nil;
+    self.streamPlaying = NO;
+    [self updateButtonStates];
+}
+
 - (void)playTrackNamed:(NSString *)name {
     if (!name) return;
+    [self.streamPlayer pause];
+    self.streamPlayer = nil;
+    self.streamPlaying = NO;
+
     NSString *fullPath = [kMusicDir stringByAppendingPathComponent:name];
     NSURL *url = [NSURL fileURLWithPath:fullPath];
     [self configureAudioSession];
@@ -437,8 +669,51 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self updateButtonStates];
 }
 
+- (void)playStreamURLString:(NSString *)urlStr title:(NSString *)title {
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) {
+        [self showAlert:@"iBookMusic" message:@"Link nhac khong hop le."];
+        return;
+    }
+    [self.player stop];
+    self.player = nil;
+
+    [self configureAudioSession];
+    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+    self.streamPlayer = [AVPlayer playerWithPlayerItem:item];
+    self.streamPlayer.volume = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefVolume];
+    [self.streamPlayer play];
+    self.streamPlaying = YES;
+    self.currentStreamTitle = title ?: @"Online Stream";
+    [[NSUserDefaults standardUserDefaults] setObject:urlStr forKey:kPrefStreamURL];
+    [[NSUserDefaults standardUserDefaults] setObject:self.currentStreamTitle forKey:kPrefStreamTitle];
+    [self updateButtonStates];
+}
+
+- (void)streamDidFinish:(NSNotification *)note {
+    if (!self.streamPlayer || note.object != self.streamPlayer.currentItem) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.streamPlaying) {
+            [self.streamPlayer seekToTime:kCMTimeZero];
+            [self.streamPlayer play];
+        }
+    });
+}
+
 - (void)toggleMusic {
     [self bumpAlpha];
+    if (self.streamPlayer) {
+        if (self.streamPlaying) {
+            [self.streamPlayer pause];
+            self.streamPlaying = NO;
+        } else {
+            [self configureAudioSession];
+            [self.streamPlayer play];
+            self.streamPlaying = YES;
+        }
+        [self updateButtonStates];
+        return;
+    }
     if (self.player) {
         if (self.player.isPlaying) {
             [self.player pause];
@@ -450,24 +725,124 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         return;
     }
     NSArray *files = [self musicFiles];
-    if (files.count == 0) {
-        [self showAlert:@"Chua co nhac" message:@"Chep file .mp3/.m4a vao:\n/var/mobile/Media/iBookMusic"];
+    if (files.count > 0) {
+        NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefTrack];
+        NSString *pick = (saved && [files containsObject:saved]) ? saved : files.firstObject;
+        [self playTrackNamed:pick];
         return;
     }
-    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefTrack];
-    NSString *pick = (saved && [files containsObject:saved]) ? saved : files.firstObject;
-    [self playTrackNamed:pick];
+    NSString *savedStream = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamURL];
+    if (savedStream.length > 0) {
+        NSString *st = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamTitle] ?: @"YouTube";
+        [self playStreamURLString:savedStream title:st];
+        return;
+    }
+    [self showAlert:@"Chua co nhac" message:@"Giu nut M de tim nhac YouTube, dan link YouTube, hoac chep file .mp3 vao /var/mobile/Media/iBookMusic"];
+}
+
+- (void)promptYouTubeLink {
+    UIViewController *vc = [self topViewController];
+    if (!vc) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Dan link YouTube"
+                                                                message:@"Dan link YouTube hoac Video ID (chay ngam)"
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"https://youtu.be/...";
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Phat" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *raw = ac.textFields.firstObject.text ?: @"";
+        NSString *vid = extractYouTubeVideoId(raw);
+        if (!vid) {
+            [self showAlert:@"YouTube" message:@"Khong tim thay Video ID hop le trong link."];
+            return;
+        }
+        NSString *streamUrl = [NSString stringWithFormat:@"%@/yt/%@.m4a", kRadioProxyBase, vid];
+        [self playStreamURLString:streamUrl title:[NSString stringWithFormat:@"YouTube (%@)", vid]];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)promptMusicSearchWithSource:(NSString *)src title:(NSString *)title {
+    UIViewController *vc = [self topViewController];
+    if (!vc) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                message:@"Nhap ten bai hat hoac tu khoa (vi du: lofi doc sach)"
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"lofi doc sach";
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Tim" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *q = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (q.length == 0) return;
+        [self searchMusicQuery:q source:src];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)searchMusicQuery:(NSString *)query source:(NSString *)src {
+    NSString *urlStr = [NSString stringWithFormat:@"%@/search?q=%@&src=%@", kRadioProxyBase, strictURLEncode(query), src];
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    [req setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err || !data) {
+                [self showAlert:@"Loi tim kiem" message:@"Khong ket noi duoc may chu tim nhac."];
+                return;
+            }
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSArray *items = [json isKindOfClass:[NSDictionary class]] ? json[@"items"] : nil;
+            if (![items isKindOfClass:[NSArray class]] || items.count == 0) {
+                [self showAlert:@"Khong tim thay" message:@"Thu tu khoa khac."];
+                return;
+            }
+            UIAlertController *sheet = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Ket qua: %@", query]
+                                                                           message:@"Chon bai de phat ngam"
+                                                                    preferredStyle:UIAlertControllerStyleActionSheet];
+            NSUInteger cap = MIN((NSUInteger)10, items.count);
+            for (NSUInteger i = 0; i < cap; i++) {
+                NSDictionary *it = items[i];
+                NSString *name = it[@"name"] ?: @"Audio";
+                NSString *surl = it[@"url"];
+                if (!surl) continue;
+                [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                    [self playStreamURLString:surl title:name];
+                }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
+            [self presentSheet:sheet fromView:self.musicBtn];
+        });
+    }];
+    [task resume];
 }
 
 - (void)musicLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     [self bumpAlpha];
     NSArray *files = [self musicFiles];
+    NSString *subtitle = self.streamPlaying && self.currentStreamTitle.length > 0
+        ? [NSString stringWithFormat:@"Dang phat: %@", self.currentStreamTitle]
+        : kMusicDir;
+
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Nhac nen"
-                                                                message:kMusicDir
+                                                                message:subtitle
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Tim nhac YouTube..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self promptMusicSearchWithSource:@"yt" title:@"Tim nhac YouTube"];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Dan link YouTube..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self promptYouTubeLink];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Tim nhac MP3 Online..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self promptMusicSearchWithSource:@"audius" title:@"Tim nhac MP3 Online"];
+    }]];
     for (NSString *f in files) {
-        [ac addAction:[UIAlertAction actionWithTitle:f style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [ac addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"[May] %@", f] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [self playTrackNamed:f];
         }]];
     }
@@ -477,30 +852,43 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         [ac addAction:[UIAlertAction actionWithTitle:label style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [[NSUserDefaults standardUserDefaults] setFloat:v.floatValue forKey:kPrefVolume];
             self.player.volume = v.floatValue;
+            self.streamPlayer.volume = v.floatValue;
         }]];
     }
-    if (self.player) {
+    if (self.player || self.streamPlayer) {
         [ac addAction:[UIAlertAction actionWithTitle:@"Tat nhac" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            [self.player stop];
-            self.player = nil;
-            [self updateButtonStates];
+            [self stopAllMusic];
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
     [self presentSheet:ac fromView:self.musicBtn];
 }
 
-#pragma mark - Book Text Extraction & Page Turn Auto-Read
+#pragma mark - Book Text + Metadata Extraction & Page Turn Auto-Read
 
-- (NSString *)extractCurrentBookText {
+- (NSDictionary *)extractCurrentBookContext {
     // 1. EPUB via active UIWebView
     NSMutableArray *webs = [NSMutableArray array];
     collectWebViews([self activeWindow], webs);
     for (UIWebView *wv in webs) {
         NSString *sel = normalizeSpeechText([wv stringByEvaluatingJavaScriptFromString:@"window.getSelection().toString()"]);
-        if (sel.length > 0) return sel;
-        NSString *body = normalizeSpeechText([wv stringByEvaluatingJavaScriptFromString:@"document.body ? document.body.innerText : ''"]);
-        if (body.length > 20) return body;
+        NSString *rawBody = [wv stringByEvaluatingJavaScriptFromString:@"document.body ? document.body.innerText : ''"];
+        NSString *body = normalizeSpeechText(rawBody);
+        NSString *text = sel.length > 0 ? sel : (body.length > 20 ? body : nil);
+        if (text) {
+            NSString *docTitle = [[wv stringByEvaluatingJavaScriptFromString:@"document.title || ''"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (docTitle.length == 0) docTitle = findNavBarTitle([self activeWindow]) ?: @"Sach EPUB";
+            NSString *heading = [[wv stringByEvaluatingJavaScriptFromString:@"(function(){var h=document.querySelector('h1,h2,h3');return h?h.innerText:'';})()"] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (heading.length == 0) heading = detectChapterFromRawText(rawBody) ?: @"";
+            return @{
+                @"text": text,
+                @"bookId": [NSString stringWithFormat:@"epub_%@", docTitle],
+                @"title": docTitle,
+                @"page": @0,
+                @"totalPages": @0,
+                @"chapter": heading ?: @""
+            };
+        }
     }
 
     // 2. PDF via hooked CGContextDrawPDFPage + CGPDFPageCopyTextString
@@ -512,9 +900,27 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         }
     }
     if (page) {
-        NSString *pdfText = normalizeSpeechText(extractTextFromPDFPage(page));
+        NSString *rawPdf = extractTextFromPDFPage(page);
+        NSString *pdfText = normalizeSpeechText(rawPdf);
+        size_t pNum = CGPDFPageGetPageNumber(page);
+        CGPDFDocumentRef doc = CGPDFPageGetDocument(page);
+        size_t totalP = doc ? CGPDFDocumentGetNumberOfPages(doc) : 0;
+        NSString *pdfTitle = extractPDFTitle(page);
         CGPDFPageRelease(page);
-        if (pdfText.length > 0) return pdfText;
+
+        if (pdfText.length > 0) {
+            if (pdfTitle.length == 0) pdfTitle = findNavBarTitle([self activeWindow]);
+            if (pdfTitle.length == 0) pdfTitle = [NSString stringWithFormat:@"PDF (%zu trang)", totalP];
+            NSString *chap = detectChapterFromRawText(rawPdf) ?: @"";
+            return @{
+                @"text": pdfText,
+                @"bookId": [NSString stringWithFormat:@"pdf_%@_%zu", pdfTitle, totalP],
+                @"title": pdfTitle,
+                @"page": @((NSUInteger)pNum),
+                @"totalPages": @((NSUInteger)totalP),
+                @"chapter": chap
+            };
+        }
     }
 
     return nil;
@@ -523,7 +929,6 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 - (void)onPDFPageChanged:(size_t)pageNum {
     BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
     if (!autoPage) return;
-    // Debounce 0.45s so fast page flipping does not trigger intermediate pages
     [self.pageDebounceTimer invalidate];
     self.pageDebounceTimer = [NSTimer scheduledTimerWithTimeInterval:0.45
                                                               target:self
@@ -535,7 +940,6 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 - (void)handleDebouncedPageTurn {
     BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
     if (!autoPage) return;
-    // Only auto-read new page if reader is currently active (not manually paused/stopped)
     if (!self.ttsActive || self.ttsPaused) return;
     [self startReadingCurrentPageFromBeginning:YES silentIfEmpty:YES];
 }
@@ -600,13 +1004,12 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     if (rate < 0.7f || rate > 1.8f) rate = 1.0f;
     self.ttsPlayer.rate = rate;
     [self.ttsPlayer prepareToPlay];
-    [self saveBookmarkForKey:self.currentTextKey index:self.ttsIndex];
+    [self saveCurrentBookProgress];
     if (!self.ttsPaused) {
         [self.ttsPlayer play];
     }
     [self updateButtonStates];
 
-    // Prefetch next sentence while current plays
     NSUInteger nextIdx = self.ttsIndex + 1;
     if (nextIdx < self.ttsChunks.count) {
         [self fetchChunkAtIndex:nextIdx session:sid completion:^(NSData *nextData) {
@@ -621,7 +1024,6 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 - (void)playNextHTTPChunk {
     NSUInteger sid = self.ttsSessionId;
     if (!self.ttsActive || self.ttsIndex >= self.ttsChunks.count) {
-        // Finished whole page -> clear bookmark so next time starts fresh
         [self clearBookmarkForKey:self.currentTextKey];
         [self stopTTSKeepBookmark:NO];
         return;
@@ -648,7 +1050,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 
 - (void)stopTTSKeepBookmark:(BOOL)keepBookmark {
     if (keepBookmark && self.currentTextKey.length > 0 && self.ttsChunks.count > 0 && self.ttsIndex < self.ttsChunks.count) {
-        [self saveBookmarkForKey:self.currentTextKey index:self.ttsIndex];
+        [self saveCurrentBookProgress];
     }
     self.ttsSessionId++;
     self.ttsActive = NO;
@@ -661,7 +1063,8 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 }
 
 - (void)startReadingCurrentPageFromBeginning:(BOOL)fromStart silentIfEmpty:(BOOL)silent {
-    NSString *text = [self extractCurrentBookText];
+    NSDictionary *ctx = [self extractCurrentBookContext];
+    NSString *text = ctx[@"text"];
     if (!text) {
         if (!silent) {
             [self showAlert:@"Khong doc duoc" message:@"Mo trang sach truoc.\nLuu y: PDF dang anh scan khong co lop chu."];
@@ -687,11 +1090,17 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self.ttsPlayer stop];
     self.ttsPlayer = nil;
     self.currentTextKey = key;
+    self.currentBookId = ctx[@"bookId"];
+    self.currentBookTitle = ctx[@"title"];
+    self.currentPage = [ctx[@"page"] unsignedIntegerValue];
+    self.currentTotalPages = [ctx[@"totalPages"] unsignedIntegerValue];
+    self.currentChapter = ctx[@"chapter"];
     self.ttsChunks = chunks;
     self.ttsIndex = startIdx;
     self.prefetchedData = nil;
     self.ttsActive = YES;
     self.ttsPaused = NO;
+    [self saveCurrentBookProgress];
     [self updateButtonStates];
     [self playNextHTTPChunk];
 }
@@ -701,17 +1110,13 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 
     if (self.ttsActive) {
         if (self.ttsPaused) {
-            // Check if user flipped to a different page while paused
-            BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
-            if (autoPage) {
-                NSString *nowText = [self extractCurrentBookText];
-                NSString *nowKey = textFingerprint(nowText);
-                if (nowKey.length > 0 && ![nowKey isEqualToString:self.currentTextKey]) {
-                    [self startReadingCurrentPageFromBeginning:YES silentIfEmpty:NO];
-                    return;
-                }
+            NSDictionary *ctx = [self extractCurrentBookContext];
+            NSString *nowKey = textFingerprint(ctx[@"text"]);
+            if (nowKey.length > 0 && ![nowKey isEqualToString:self.currentTextKey]) {
+                // User switched to a different page or different book -> resume that book/page's own bookmark
+                [self startReadingCurrentPageFromBeginning:NO silentIfEmpty:NO];
+                return;
             }
-            // Resume exact audio position (or re-fetch current chunk if player cleared)
             self.ttsPaused = NO;
             [self configureAudioSession];
             if (self.ttsPlayer) {
@@ -723,13 +1128,12 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         } else {
             self.ttsPaused = YES;
             [self.ttsPlayer pause];
-            [self saveBookmarkForKey:self.currentTextKey index:self.ttsIndex];
+            [self saveCurrentBookProgress];
             [self updateButtonStates];
         }
         return;
     }
 
-    // Stopped/fresh start: always resume from saved bookmark if available (unless user explicitly resets)
     [self startReadingCurrentPageFromBeginning:NO silentIfEmpty:NO];
 }
 
@@ -749,6 +1153,9 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
             [self stopTTSKeepBookmark:YES];
         }]];
     }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Lich su doc sach (Trang/Chuong)..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self showReadingHistory];
+    }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Doc lai tu dau trang nay" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self startReadingCurrentPageFromBeginning:YES silentIfEmpty:NO];
     }]];
