@@ -7,9 +7,11 @@
 
 static NSString *const kMusicDir = @"/var/mobile/Media/iBookMusic";
 static NSString *const kProgressFile = @"/var/mobile/Media/iBookMusic/reading_progress.json";
+static NSString *const kOcrCacheFile = @"/var/mobile/Media/iBookMusic/ocr_cache.json";
 static NSString *const kRadioProxyBase = @"http://simonradio-proxy.simon-x-smg.workers.dev";
 static NSString *const kTTSProxyBase = @"http://simonradio-proxy.simon-x-smg.workers.dev/proxy/tts.mp3?url=";
 static NSString *const kVivibeWorkerBase = @"http://simon-vivibe-tts.simon-x-smg.workers.dev/tts.mp3";
+static NSString *const kOcrWorkerBase = @"http://simon-vivibe-tts.simon-x-smg.workers.dev/ocr";
 
 static NSString *const kPrefTrack = @"iBookMusic_Track";
 static NSString *const kPrefStreamURL = @"iBookMusic_StreamURL";
@@ -23,6 +25,7 @@ static NSString *const kPrefRate = @"iBookMusic_Rate";
 static NSString *const kPrefApiKey = @"iBookMusic_VivibeKey";
 static NSString *const kPrefVivibeVoice = @"iBookMusic_VivibeVoice";
 static NSString *const kPrefAutoPage = @"iBookMusic_AutoPage";
+static NSString *const kPrefScreenOCRMode = @"iBookMusic_ScreenOCRMode";
 
 // Public YouTube TV OAuth client (same as rustypipe / ipad-tube)
 static NSString *const kYTOAuthClientId = @"861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com";
@@ -126,6 +129,7 @@ static BOOL isAppleIDSignInPopup(NSString *title, NSString *msg) {
 @property (nonatomic, assign) NSUInteger ttsSessionId;
 @property (nonatomic, assign) BOOL ttsActive;
 @property (nonatomic, assign) BOOL ttsPaused;
+@property (nonatomic, assign) BOOL ocrLoading;
 @property (nonatomic, strong) NSData *prefetchedData;
 @property (nonatomic, assign) NSUInteger prefetchedIndex;
 @property (nonatomic, strong) NSURLSession *urlSession;
@@ -541,10 +545,16 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self.musicBtn setTitleColor:(playing ? [UIColor colorWithRed:0.3 green:0.9 blue:0.4 alpha:1.0] : [UIColor whiteColor])
                         forState:UIControlStateNormal];
 
-    BOOL speaking = (self.ttsActive && !self.ttsPaused);
-    [self.readBtn setTitle:(speaking ? @"R*" : @"R") forState:UIControlStateNormal];
-    [self.readBtn setTitleColor:(speaking ? [UIColor colorWithRed:0.35 green:0.75 blue:1.0 alpha:1.0] : [UIColor whiteColor])
-                       forState:UIControlStateNormal];
+    if (self.ocrLoading) {
+        [self.readBtn setTitle:@"..." forState:UIControlStateNormal];
+        [self.readBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.85 blue:0.25 alpha:1.0]
+                           forState:UIControlStateNormal];
+    } else {
+        BOOL speaking = (self.ttsActive && !self.ttsPaused);
+        [self.readBtn setTitle:(speaking ? @"R*" : @"R") forState:UIControlStateNormal];
+        [self.readBtn setTitleColor:(speaking ? [UIColor colorWithRed:0.35 green:0.75 blue:1.0 alpha:1.0] : [UIColor whiteColor])
+                           forState:UIControlStateNormal];
+    }
 }
 
 #pragma mark - Per-Book Persistent Progress (reading_progress.json)
@@ -1504,22 +1514,196 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         NSString *pdfTitle = extractPDFTitle(page);
         CGPDFPageRelease(page);
 
-        if (pdfText.length > 0) {
-            if (pdfTitle.length == 0) pdfTitle = findNavBarTitle([self activeWindow]);
-            if (pdfTitle.length == 0) pdfTitle = [NSString stringWithFormat:@"PDF (%zu trang)", totalP];
-            NSString *chap = detectChapterFromRawText(rawPdf) ?: @"";
-            return @{
-                @"text": pdfText,
-                @"bookId": [NSString stringWithFormat:@"pdf_%@_%zu", pdfTitle, totalP],
-                @"title": pdfTitle,
-                @"page": @((NSUInteger)pNum),
-                @"totalPages": @((NSUInteger)totalP),
-                @"chapter": chap
-            };
-        }
+        if (pdfTitle.length == 0) pdfTitle = findNavBarTitle([self activeWindow]);
+        if (pdfTitle.length == 0) pdfTitle = [NSString stringWithFormat:@"PDF (%zu trang)", totalP];
+        NSString *chap = detectChapterFromRawText(rawPdf) ?: @"";
+        return @{
+            @"text": pdfText ?: @"",
+            @"bookId": [NSString stringWithFormat:@"pdf_%@_%zu", pdfTitle, totalP],
+            @"title": pdfTitle,
+            @"page": @((NSUInteger)pNum),
+            @"totalPages": @((NSUInteger)totalP),
+            @"chapter": chap,
+            @"isPDF": @YES
+        };
     }
 
     return nil;
+}
+
+#pragma mark - Page / Screen Capture & Cloud OCR (Workers AI Vision)
+
+- (NSData *)capturePDFPageJPEG {
+    CGPDFPageRef page = NULL;
+    @synchronized(gPDFLock) {
+        if (gLastPDFPage) {
+            page = gLastPDFPage;
+            CGPDFPageRetain(page);
+        }
+    }
+    if (!page) return nil;
+    NSData *jpeg = nil;
+    @autoreleasepool {
+        CGRect box = CGPDFPageGetBoxRect(page, kCGPDFMediaBox);
+        if (box.size.width > 10 && box.size.height > 10) {
+            CGFloat maxW = 1000.0;
+            CGFloat scale = MIN(maxW / box.size.width, 1400.0 / box.size.height);
+            CGSize target = CGSizeMake(floor(box.size.width * scale), floor(box.size.height * scale));
+            UIGraphicsBeginImageContextWithOptions(target, YES, 1.0);
+            CGContextRef ctx = UIGraphicsGetCurrentContext();
+            if (ctx) {
+                [[UIColor whiteColor] setFill];
+                CGContextFillRect(ctx, CGRectMake(0, 0, target.width, target.height));
+                CGContextTranslateCTM(ctx, 0.0, target.height);
+                CGContextScaleCTM(ctx, scale, -scale);
+                CGContextTranslateCTM(ctx, -box.origin.x, -box.origin.y);
+                if (orig_CGContextDrawPDFPage) {
+                    orig_CGContextDrawPDFPage(ctx, page);
+                } else {
+                    CGContextDrawPDFPage(ctx, page);
+                }
+                UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+                if (img) jpeg = UIImageJPEGRepresentation(img, 0.72);
+            }
+            UIGraphicsEndImageContext();
+        }
+    }
+    CGPDFPageRelease(page);
+    return jpeg;
+}
+
+- (NSData *)captureActiveScreenJPEG {
+    UIWindow *win = [self activeWindow];
+    if (!win) return nil;
+    NSData *jpeg = nil;
+    @autoreleasepool {
+        BOOL wasHidden = self.pillView.hidden;
+        self.pillView.hidden = YES;
+        CGRect b = win.bounds;
+        // Scale 1.0 keeps memory <4MB on iPad Mini 1 (768x1024) while remaining sharp for OCR
+        UIGraphicsBeginImageContextWithOptions(b.size, YES, 1.0);
+        BOOL ok = [win drawViewHierarchyInRect:b afterScreenUpdates:NO];
+        if (!ok) {
+            [win.layer renderInContext:UIGraphicsGetCurrentContext()];
+        }
+        UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+        self.pillView.hidden = wasHidden;
+        if (img) jpeg = UIImageJPEGRepresentation(img, 0.72);
+    }
+    return jpeg;
+}
+
+- (NSString *)imageSampleKey:(NSData *)data {
+    if (data.length == 0) return @"";
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    NSUInteger len = data.length;
+    NSUInteger h = len;
+    NSUInteger step = MAX((NSUInteger)1, len / 64);
+    for (NSUInteger i = 0; i < len; i += step) {
+        h = (h * 33) ^ bytes[i];
+    }
+    return [NSString stringWithFormat:@"scr_%lu_%lu", (unsigned long)len, (unsigned long)h];
+}
+
+- (NSMutableDictionary *)loadOcrCache {
+    NSData *data = [NSData dataWithContentsOfFile:kOcrCacheFile];
+    if (data) {
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+        if ([obj isKindOfClass:[NSMutableDictionary class]]) return obj;
+    }
+    return [NSMutableDictionary dictionary];
+}
+
+- (void)saveOcrCache:(NSMutableDictionary *)cache {
+    // ponytail: cap at 40 cached OCR pages on disk; raise or switch to SQLite if caching whole books
+    while (cache.count > 40) {
+        [cache removeObjectForKey:cache.allKeys.firstObject];
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:cache options:0 error:nil];
+    if (data) [data writeToFile:kOcrCacheFile atomically:YES];
+}
+
+- (void)requestCloudOCRWithJPEG:(NSData *)jpeg cacheKey:(NSString *)cacheKey context:(NSDictionary *)baseCtx fromBeginning:(BOOL)fromStart silentIfEmpty:(BOOL)silent {
+    if (!jpeg || jpeg.length < 500) {
+        if (!silent) [self showAlert:@"Khong chup duoc trang" message:@"Mo trang sach truoc khi bam R."];
+        return;
+    }
+
+    NSMutableDictionary *cache = [self loadOcrCache];
+    NSString *cachedText = cache[cacheKey];
+    if ([cachedText isKindOfClass:[NSString class]] && cachedText.length > 0) {
+        NSMutableDictionary *ctx = [baseCtx mutableCopy] ?: [NSMutableDictionary dictionary];
+        ctx[@"text"] = cachedText;
+        if (!ctx[@"chapter"] || [ctx[@"chapter"] length] == 0) {
+            ctx[@"chapter"] = detectChapterFromRawText(cachedText) ?: @"";
+        }
+        [self beginSpeakingContext:ctx fromBeginning:fromStart];
+        return;
+    }
+
+    NSString *apiKey = [[[NSUserDefaults standardUserDefaults] stringForKey:kPrefApiKey]
+                        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (apiKey.length == 0) {
+        if (!silent) {
+            [self showAlert:@"Can API Key Vivibe" message:@"Giu nut R -> Nhap API Key Vivibe de quet OCR trang sach hinh anh."];
+        }
+        return;
+    }
+
+    self.ttsSessionId++;
+    NSUInteger sid = self.ttsSessionId;
+    [self.ttsPlayer stop];
+    self.ttsPlayer = nil;
+    self.ttsActive = NO;
+    self.ttsPaused = NO;
+    self.ocrLoading = YES;
+    [self updateButtonStates];
+
+    NSString *urlStr = [NSString stringWithFormat:@"%@?key=%@", kOcrWorkerBase, strictURLEncode(apiKey)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 35.0;
+    [req setValue:@"image/jpeg" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+    req.HTTPBody = jpeg;
+
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (sid != self.ttsSessionId) return;
+            self.ocrLoading = NO;
+            [self updateButtonStates];
+
+            if (err || !data) {
+                if (!silent) {
+                    [self showAlert:@"Loi OCR" message:[NSString stringWithFormat:@"Khong ket noi duoc OCR (%ld). Kiem tra Wi-Fi.", (long)err.code]];
+                }
+                return;
+            }
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSString *rawText = [j isKindOfClass:[NSDictionary class]] ? j[@"text"] : nil;
+            NSString *clean = normalizeSpeechText(rawText);
+            if (clean.length == 0) {
+                if (!silent) {
+                    NSString *detail = [j isKindOfClass:[NSDictionary class]] ? (j[@"detail"] ?: j[@"error"]) : nil;
+                    [self showAlert:@"Khong thay chu" message:(detail ?: @"Trang nay khong co chu de doc.")];
+                }
+                return;
+            }
+
+            NSMutableDictionary *c2 = [self loadOcrCache];
+            c2[cacheKey] = clean;
+            [self saveOcrCache:c2];
+
+            NSMutableDictionary *ctx = [baseCtx mutableCopy] ?: [NSMutableDictionary dictionary];
+            ctx[@"text"] = clean;
+            if (!ctx[@"chapter"] || [ctx[@"chapter"] length] == 0) {
+                ctx[@"chapter"] = detectChapterFromRawText(rawText) ?: @"";
+            }
+            [self beginSpeakingContext:ctx fromBeginning:fromStart];
+        });
+    }];
+    [task resume];
 }
 
 - (void)onPDFPageChanged:(size_t)pageNum {
@@ -1649,6 +1833,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         [self saveCurrentBookProgress];
     }
     self.ttsSessionId++;
+    self.ocrLoading = NO;
     self.ttsActive = NO;
     self.ttsPaused = NO;
     [self.ttsPlayer stop];
@@ -1658,15 +1843,9 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self updateButtonStates];
 }
 
-- (void)startReadingCurrentPageFromBeginning:(BOOL)fromStart silentIfEmpty:(BOOL)silent {
-    NSDictionary *ctx = [self extractCurrentBookContext];
+- (void)beginSpeakingContext:(NSDictionary *)ctx fromBeginning:(BOOL)fromStart {
     NSString *text = ctx[@"text"];
-    if (!text) {
-        if (!silent) {
-            [self showAlert:@"Khong doc duoc" message:@"Mo trang sach truoc.\nLuu y: PDF dang anh scan khong co lop chu."];
-        }
-        return;
-    }
+    if (text.length == 0) return;
 
     NSString *key = textFingerprint(text);
     NSString *apiKey = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefApiKey];
@@ -1685,6 +1864,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     self.ttsSessionId++;
     [self.ttsPlayer stop];
     self.ttsPlayer = nil;
+    self.ocrLoading = NO;
     self.currentTextKey = key;
     self.currentBookId = ctx[@"bookId"];
     self.currentBookTitle = ctx[@"title"];
@@ -1701,17 +1881,72 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self playNextHTTPChunk];
 }
 
+- (void)startReadingCurrentPageFromBeginning:(BOOL)fromStart silentIfEmpty:(BOOL)silent {
+    BOOL screenOCR = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefScreenOCRMode];
+    NSDictionary *ctx = [self extractCurrentBookContext];
+
+    if (screenOCR) {
+        // Always capture ONLY the currently visible screen (works for EPUB, scanned PDF, weird-font PDF)
+        NSData *jpeg = [self captureActiveScreenJPEG];
+        NSString *title = ctx[@"title"] ?: (findNavBarTitle([self activeWindow]) ?: @"Trang man hinh");
+        NSString *bookId = ctx[@"bookId"] ?: [NSString stringWithFormat:@"screen_%@", title];
+        NSUInteger pNum = [ctx[@"page"] unsignedIntegerValue];
+        NSString *cacheKey = ([ctx[@"isPDF"] boolValue] && pNum > 0)
+            ? [NSString stringWithFormat:@"%@__p%lu", bookId, (unsigned long)pNum]
+            : [self imageSampleKey:jpeg];
+        NSDictionary *baseCtx = @{
+            @"bookId": bookId,
+            @"title": title,
+            @"page": ctx[@"page"] ?: @0,
+            @"totalPages": ctx[@"totalPages"] ?: @0,
+            @"chapter": ctx[@"chapter"] ?: @""
+        };
+        [self requestCloudOCRWithJPEG:jpeg cacheKey:cacheKey context:baseCtx fromBeginning:fromStart silentIfEmpty:silent];
+        return;
+    }
+
+    NSString *text = ctx[@"text"];
+    if (text.length >= 15) {
+        [self beginSpeakingContext:ctx fromBeginning:fromStart];
+        return;
+    }
+
+    // Auto OCR fallback for image-only / scanned PDFs (or pages without extractable text)
+    NSData *jpeg = [ctx[@"isPDF"] boolValue] ? ([self capturePDFPageJPEG] ?: [self captureActiveScreenJPEG]) : [self captureActiveScreenJPEG];
+    NSString *title = ctx[@"title"] ?: (findNavBarTitle([self activeWindow]) ?: @"Sach scan");
+    NSString *bookId = ctx[@"bookId"] ?: [NSString stringWithFormat:@"scan_%@", title];
+    NSUInteger pNum = [ctx[@"page"] unsignedIntegerValue];
+    NSString *cacheKey = ([ctx[@"isPDF"] boolValue] && pNum > 0)
+        ? [NSString stringWithFormat:@"%@__p%lu", bookId, (unsigned long)pNum]
+        : [self imageSampleKey:jpeg];
+    NSDictionary *baseCtx = @{
+        @"bookId": bookId,
+        @"title": title,
+        @"page": ctx[@"page"] ?: @0,
+        @"totalPages": ctx[@"totalPages"] ?: @0,
+        @"chapter": ctx[@"chapter"] ?: @""
+    };
+    [self requestCloudOCRWithJPEG:jpeg cacheKey:cacheKey context:baseCtx fromBeginning:fromStart silentIfEmpty:silent];
+}
+
 - (void)toggleRead {
     [self bumpAlpha];
 
+    if (self.ocrLoading) {
+        [self stopTTSKeepBookmark:NO];
+        return;
+    }
+
     if (self.ttsActive) {
         if (self.ttsPaused) {
-            NSDictionary *ctx = [self extractCurrentBookContext];
-            NSString *nowKey = textFingerprint(ctx[@"text"]);
-            if (nowKey.length > 0 && ![nowKey isEqualToString:self.currentTextKey]) {
-                // User switched to a different page or different book -> resume that book/page's own bookmark
-                [self startReadingCurrentPageFromBeginning:NO silentIfEmpty:NO];
-                return;
+            BOOL screenOCR = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefScreenOCRMode];
+            if (!screenOCR) {
+                NSDictionary *ctx = [self extractCurrentBookContext];
+                NSString *nowKey = textFingerprint(ctx[@"text"]);
+                if (nowKey.length > 0 && ![nowKey isEqualToString:self.currentTextKey]) {
+                    [self startReadingCurrentPageFromBeginning:NO silentIfEmpty:NO];
+                    return;
+                }
             }
             self.ttsPaused = NO;
             [self configureAudioSession];
@@ -1737,14 +1972,15 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     [self bumpAlpha];
     BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
-    NSString *modeLabel = autoPage
-        ? @"Che do: Lat trang la doc [DANG BAT]"
-        : @"Che do: Doc tiep tu diem dung [DANG BAT]";
+    BOOL screenOCR = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefScreenOCRMode];
+    NSString *modeLabel = [NSString stringWithFormat:@"%@ | %@",
+                           autoPage ? @"Lat trang la doc" : @"Doc tiep diem dung",
+                           screenOCR ? @"OCR man hinh: BAT" : @"OCR: Tu dong (PDF anh)"];
 
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Doc sach (Vivibe)"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Doc sach (Vivibe + OCR)"
                                                                 message:modeLabel
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
-    if (self.ttsActive) {
+    if (self.ttsActive || self.ocrLoading) {
         [ac addAction:[UIAlertAction actionWithTitle:@"Dung doc (luu diem dung)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
             [self stopTTSKeepBookmark:YES];
         }]];
@@ -1754,6 +1990,11 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Doc lai tu dau trang nay" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self startReadingCurrentPageFromBeginning:YES silentIfEmpty:NO];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:(screenOCR ? @"OCR: Chuyen ve Tu dong (nhanh)" : @"OCR: Bat chi doc trang tren man hinh (moi sach)")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [[NSUserDefaults standardUserDefaults] setBool:!screenOCR forKey:kPrefScreenOCRMode];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:(autoPage ? @"Chuyen: Doc tiep tu diem dung" : @"Chuyen: Lat trang nao doc trang do")
                                            style:UIAlertActionStyleDefault

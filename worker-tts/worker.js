@@ -8,6 +8,7 @@
 //   GET  /v1/voices
 //   GET  /tts.mp3?q=<text>&voice=my_review&speed=0.9&key=<API_KEY>
 //   POST /v1/tts   (X-API-Key: <API_KEY>, JSON: { text, voice?, speed?, format?: "mp3"|"json" })
+//   POST /ocr      (X-API-Key: <API_KEY>, raw image/jpeg body -> JSON { ok, text, engine })
 
 const FIREBASE_API_KEY = "AIzaSyBEfuL7qePYp9WlBFPjVLXLKN5Us6rr6tg";
 const FIREBASE_REFRESH_URL = `https://securetoken.googleapis.com/v1/token?key=${FIREBASE_API_KEY}`;
@@ -185,6 +186,108 @@ async function handleTTS(text, voiceKey, speed, format, env) {
   return new Response(audioResp.body, { status: 200, headers: outHeaders });
 }
 
+const OCR_PROMPT =
+  "Trích xuất toàn bộ chữ trong trang sách của ảnh này theo đúng thứ tự đọc từ trên xuống dưới. " +
+  "Giữ đúng dấu tiếng Việt. Bỏ qua thanh trạng thái iPad, số trang, tiêu đề lặp đầu/cuối trang, nút nổi M/R. " +
+  "Chỉ trả về đúng nội dung văn bản sách thuần túy, không thêm lời mở đầu, giải thích hay markdown. " +
+  "Nếu ảnh không có chữ nào của sách thì trả về đúng chuỗi: EMPTY";
+
+function arrayBufferToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  const chunk = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function runWorkersAIOcr(imageBytes, mimeType, env) {
+  if (!env.AI) throw new Error("AI binding unavailable");
+  const b64 = arrayBufferToBase64(imageBytes);
+  const dataUri = `data:${mimeType};base64,${b64}`;
+  const models = [
+    "@cf/meta/llama-4-scout-17b-16e-instruct",
+    "@cf/meta/llama-3.2-11b-vision-instruct"
+  ];
+  let lastErr = "no_model";
+  for (const model of models) {
+    try {
+      const resp = await env.AI.run(model, {
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: OCR_PROMPT },
+              { type: "image_url", image_url: { url: dataUri } }
+            ]
+          }
+        ],
+        max_tokens: 1800,
+        temperature: 0.1
+      });
+      const text =
+        (resp && typeof resp.response === "string" && resp.response) ||
+        (resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content) ||
+        "";
+      const cleaned = text.trim();
+      if (cleaned === "EMPTY") return { text: "", engine: model };
+      if (cleaned.length > 0) {
+        return { text: cleaned, engine: model };
+      }
+      lastErr = `${model}: empty`;
+    } catch (e) {
+      lastErr = `${model}: ${e && e.message ? e.message : String(e)}`;
+    }
+  }
+  throw new Error(lastErr);
+}
+
+async function runOcrSpaceFallback(imageBytes, env) {
+  const b64 = arrayBufferToBase64(imageBytes);
+  const form = new URLSearchParams();
+  form.set("base64Image", `data:image/jpeg;base64,${b64}`);
+  form.set("language", "vnm");
+  form.set("OCREngine", "2");
+  form.set("isOverlayRequired", "false");
+  const r = await fetch("https://api.ocr.space/parse/image", {
+    method: "POST",
+    headers: {
+      "apikey": env.OCR_SPACE_KEY || "helloworld",
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: form.toString()
+  });
+  if (!r.ok) throw new Error(`OCR.space HTTP ${r.status}`);
+  const d = await r.json();
+  const parsed = d && d.ParsedResults && d.ParsedResults[0] && d.ParsedResults[0].ParsedText;
+  if (parsed && parsed.trim().length > 0) {
+    return { text: parsed.trim(), engine: "ocr.space" };
+  }
+  throw new Error((d && d.ErrorMessage && String(d.ErrorMessage)) || "OCR.space empty");
+}
+
+async function handleOCR(request, env) {
+  if (request.method !== "POST") return jsonResp({ error: "method_not_allowed" }, 405);
+  const buf = await request.arrayBuffer();
+  if (!buf || buf.byteLength < 500) return jsonResp({ error: "empty_image" }, 400);
+  if (buf.byteLength > 2500000) return jsonResp({ error: "image_too_large", max: 2500000 }, 413);
+  const ct = (request.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+  const mime = (ct === "image/png" || ct === "image/jpeg" || ct === "image/webp") ? ct : "image/jpeg";
+
+  try {
+    const out = await runWorkersAIOcr(buf, mime, env);
+    return jsonResp({ ok: true, text: out.text, engine: out.engine });
+  } catch (aiErr) {
+    try {
+      const fb = await runOcrSpaceFallback(buf, env);
+      return jsonResp({ ok: true, text: fb.text, engine: fb.engine });
+    } catch (fbErr) {
+      return jsonResp({ error: "ocr_failed", detail: `${aiErr.message} | ${fbErr.message}` }, 502);
+    }
+  }
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
@@ -197,12 +300,20 @@ export default {
         service: "simon-vivibe-tts",
         accounts: getPool(env).length,
         voices: Object.keys(VOICES),
-        auth_required: Boolean(env.API_KEY)
+        auth_required: Boolean(env.API_KEY),
+        ocr_ai: Boolean(env.AI)
       });
     }
 
     if (path === "/v1/voices") {
       return jsonResp({ voices: VOICES });
+    }
+
+    if (path === "/ocr" || path === "/v1/ocr") {
+      if (!checkApiKey(request, url, env)) {
+        return jsonResp({ error: "unauthorized", message: "Invalid or missing API key" }, 401);
+      }
+      return handleOCR(request, env);
     }
 
     if (path === "/tts.mp3" || path === "/v1/tts") {
