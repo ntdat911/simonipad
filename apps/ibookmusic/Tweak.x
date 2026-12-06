@@ -93,6 +93,13 @@ static BOOL isAppleIDSignInPopup(NSString *title, NSString *msg) {
 @property (nonatomic, strong) UIButton *readBtn;
 @property (nonatomic, strong) AVAudioPlayer *player;
 @property (nonatomic, strong) AVPlayer *streamPlayer;
+@property (nonatomic, strong) AVPlayerItem *observedItem;
+@property (nonatomic, strong) NSArray *streamCandidates;
+@property (nonatomic, assign) NSUInteger streamCandidateIdx;
+@property (nonatomic, strong) NSDictionary *streamHeaders;
+@property (nonatomic, copy) NSString *pendingYTVideoId;
+@property (nonatomic, copy) NSString *pendingYTTitle;
+@property (nonatomic, assign) BOOL pendingYTUsedVR;
 @property (nonatomic, assign) BOOL streamPlaying;
 @property (nonatomic, copy) NSString *currentStreamTitle;
 @property (nonatomic, strong) AVAudioPlayer *ttsPlayer;
@@ -677,19 +684,34 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [vc presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)clearStreamObserver {
+    if (self.observedItem) {
+        @try {
+            [self.observedItem removeObserver:self forKeyPath:@"status"];
+        } @catch (NSException *e) {}
+        self.observedItem = nil;
+    }
+}
+
 - (void)stopAllMusic {
     [self.player stop];
     self.player = nil;
+    [self clearStreamObserver];
     [self.streamPlayer pause];
     self.streamPlayer = nil;
+    self.streamCandidates = nil;
+    self.pendingYTVideoId = nil;
     self.streamPlaying = NO;
     [self updateButtonStates];
 }
 
 - (void)playTrackNamed:(NSString *)name {
     if (!name) return;
+    [self clearStreamObserver];
     [self.streamPlayer pause];
     self.streamPlayer = nil;
+    self.streamCandidates = nil;
+    self.pendingYTVideoId = nil;
     self.streamPlaying = NO;
 
     NSString *fullPath = [kMusicDir stringByAppendingPathComponent:name];
@@ -709,38 +731,100 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self updateButtonStates];
 }
 
-- (void)playStreamURLString:(NSString *)urlStr title:(NSString *)title headers:(NSDictionary *)headers saveAsDirectStream:(BOOL)saveStream {
+- (void)startStreamCandidateAtIndex:(NSUInteger)idx {
+    if (idx >= self.streamCandidates.count) {
+        [self stopAllMusic];
+        return;
+    }
+    self.streamCandidateIdx = idx;
+    NSString *urlStr = self.streamCandidates[idx];
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) {
-        [self showAlert:@"iBookMusic" message:@"Link nhac khong hop le."];
+        [self startStreamCandidateAtIndex:idx + 1];
+        return;
+    }
+    [self clearStreamObserver];
+    [self.streamPlayer pause];
+    self.streamPlayer = nil;
+
+    [self configureAudioSession];
+    AVPlayerItem *item = nil;
+    if (self.streamHeaders.count > 0) {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ @"AVURLAssetHTTPHeaderFieldsKey": self.streamHeaders }];
+        item = [AVPlayerItem playerItemWithAsset:asset];
+    } else {
+        item = [AVPlayerItem playerItemWithURL:url];
+    }
+    self.observedItem = item;
+    [item addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionNew context:NULL];
+
+    self.streamPlayer = [AVPlayer playerWithPlayerItem:item];
+    self.streamPlayer.volume = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefVolume];
+    [self.streamPlayer play];
+    self.streamPlaying = YES;
+    [self updateButtonStates];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (object != self.observedItem || ![keyPath isEqualToString:@"status"]) return;
+    AVPlayerItem *item = (AVPlayerItem *)object;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (item != self.observedItem) return;
+        if (item.status == AVPlayerItemStatusReadyToPlay) {
+            [self configureAudioSession];
+            self.streamPlayer.volume = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefVolume];
+            if (self.streamPlaying) {
+                [self.streamPlayer play];
+            }
+            [self updateButtonStates];
+        } else if (item.status == AVPlayerItemStatusFailed) {
+            NSError *err = item.error;
+            NSUInteger nextIdx = self.streamCandidateIdx + 1;
+            if (nextIdx < self.streamCandidates.count) {
+                [self startStreamCandidateAtIndex:nextIdx];
+                return;
+            }
+            if (self.pendingYTVideoId.length == 11 && !self.pendingYTUsedVR) {
+                NSString *vid = self.pendingYTVideoId;
+                NSString *t = self.pendingYTTitle;
+                [self clearStreamObserver];
+                [self resolveAndPlayYouTubeVideoId:vid title:t useVRClient:YES];
+                return;
+            }
+            [self stopAllMusic];
+            [self showAlert:@"Loi phat nhac"
+                    message:[NSString stringWithFormat:@"AVPlayer khong phat duoc (%ld): %@",
+                             (long)err.code, err.localizedDescription ?: @"Stream loi / bi chan"]];
+        }
+    });
+}
+
+- (void)playStreamCandidates:(NSArray *)urls title:(NSString *)title headers:(NSDictionary *)headers saveAsDirectStream:(BOOL)saveStream videoId:(NSString *)vid usedVR:(BOOL)usedVR {
+    if (urls.count == 0) {
+        [self showAlert:@"iBookMusic" message:@"Khong co link nhac hop le."];
         return;
     }
     [self.player stop];
     self.player = nil;
 
-    [self configureAudioSession];
-    AVPlayerItem *item = nil;
-    if (headers.count > 0) {
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ @"AVURLAssetHTTPHeaderFieldsKey": headers }];
-        item = [AVPlayerItem playerItemWithAsset:asset];
-    } else {
-        item = [AVPlayerItem playerItemWithURL:url];
-    }
-    self.streamPlayer = [AVPlayer playerWithPlayerItem:item];
-    self.streamPlayer.volume = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefVolume];
-    [self.streamPlayer play];
-    self.streamPlaying = YES;
+    self.streamCandidates = urls;
+    self.streamHeaders = headers;
+    self.pendingYTVideoId = vid;
+    self.pendingYTTitle = title;
+    self.pendingYTUsedVR = usedVR;
     self.currentStreamTitle = title ?: @"Online Stream";
+
     if (saveStream) {
-        [[NSUserDefaults standardUserDefaults] setObject:urlStr forKey:kPrefStreamURL];
+        [[NSUserDefaults standardUserDefaults] setObject:urls.firstObject forKey:kPrefStreamURL];
         [[NSUserDefaults standardUserDefaults] removeObjectForKey:kPrefLastYTVid];
     }
     [[NSUserDefaults standardUserDefaults] setObject:self.currentStreamTitle forKey:kPrefStreamTitle];
-    [self updateButtonStates];
+    [self startStreamCandidateAtIndex:0];
 }
 
 - (void)playStreamURLString:(NSString *)urlStr title:(NSString *)title {
-    [self playStreamURLString:urlStr title:title headers:nil saveAsDirectStream:YES];
+    if (urlStr.length == 0) return;
+    [self playStreamCandidates:@[ urlStr ] title:title headers:nil saveAsDirectStream:YES videoId:nil usedVR:YES];
 }
 
 - (void)resolveAndPlayYouTubeVideoId:(NSString *)videoId title:(NSString *)title useVRClient:(BOOL)useVR {
@@ -777,46 +861,51 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
             }
             NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             NSDictionary *sd = [json isKindOfClass:[NSDictionary class]] ? json[@"streamingData"] : nil;
-            NSString *pickedUrl = nil;
+            NSMutableArray *candidates = [NSMutableArray array];
 
             if ([sd isKindOfClass:[NSDictionary class]]) {
+                // 1. Native Apple HLS (.m3u8) - most reliable on iOS 8.4 AVPlayer
+                if ([sd[@"hlsManifestUrl"] isKindOfClass:[NSString class]] && [sd[@"hlsManifestUrl"] length] > 0) {
+                    [candidates addObject:sd[@"hlsManifestUrl"]];
+                }
+                // 2. Progressive MP4 (e.g. itag 18, muxed AAC audio) - natively supported on iOS 8.4
+                if ([sd[@"formats"] isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *f in sd[@"formats"]) {
+                        NSString *u = [f isKindOfClass:[NSDictionary class]] ? f[@"url"] : nil;
+                        if ([u isKindOfClass:[NSString class]] && u.length > 0 && ![candidates containsObject:u]) {
+                            [candidates addObject:u];
+                            break;
+                        }
+                    }
+                }
+                // 3. Adaptive audio/mp4 (DASH) as last fallback
                 NSArray *adaptive = sd[@"adaptiveFormats"];
                 if ([adaptive isKindOfClass:[NSArray class]]) {
                     for (NSDictionary *f in adaptive) {
                         NSString *mime = [f isKindOfClass:[NSDictionary class]] ? f[@"mimeType"] : nil;
                         NSString *u = [f isKindOfClass:[NSDictionary class]] ? f[@"url"] : nil;
                         if ([mime isKindOfClass:[NSString class]] && [u isKindOfClass:[NSString class]] &&
-                            [mime rangeOfString:@"audio/mp4"].location != NSNotFound) {
-                            pickedUrl = u;
-                            break;
-                        }
-                    }
-                }
-                if (!pickedUrl && [sd[@"hlsManifestUrl"] isKindOfClass:[NSString class]]) {
-                    pickedUrl = sd[@"hlsManifestUrl"];
-                }
-                if (!pickedUrl && [sd[@"formats"] isKindOfClass:[NSArray class]]) {
-                    for (NSDictionary *f in sd[@"formats"]) {
-                        NSString *u = [f isKindOfClass:[NSDictionary class]] ? f[@"url"] : nil;
-                        if ([u isKindOfClass:[NSString class]]) {
-                            pickedUrl = u;
+                            [mime rangeOfString:@"audio/mp4"].location != NSNotFound && ![candidates containsObject:u]) {
+                            [candidates addObject:u];
                             break;
                         }
                     }
                 }
             }
 
-            if (pickedUrl.length > 0) {
+            if (candidates.count > 0) {
                 NSString *resolvedTitle = title;
                 if (resolvedTitle.length == 0 && [json[@"videoDetails"][@"title"] isKindOfClass:[NSString class]]) {
                     resolvedTitle = json[@"videoDetails"][@"title"];
                 }
                 [[NSUserDefaults standardUserDefaults] setObject:videoId forKey:kPrefLastYTVid];
                 [[NSUserDefaults standardUserDefaults] removeObjectForKey:kPrefStreamURL];
-                [self playStreamURLString:pickedUrl
-                                    title:(resolvedTitle ?: [NSString stringWithFormat:@"YouTube (%@)", videoId])
-                                  headers:@{ @"User-Agent": ua }
-                       saveAsDirectStream:NO];
+                [self playStreamCandidates:candidates
+                                     title:(resolvedTitle ?: [NSString stringWithFormat:@"YouTube (%@)", videoId])
+                                   headers:@{ @"User-Agent": ua }
+                        saveAsDirectStream:NO
+                                   videoId:videoId
+                                    usedVR:useVR];
                 return;
             }
 
