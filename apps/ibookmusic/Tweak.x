@@ -14,6 +14,7 @@ static NSString *const kVivibeWorkerBase = @"http://simon-vivibe-tts.simon-x-smg
 static NSString *const kPrefTrack = @"iBookMusic_Track";
 static NSString *const kPrefStreamURL = @"iBookMusic_StreamURL";
 static NSString *const kPrefStreamTitle = @"iBookMusic_StreamTitle";
+static NSString *const kPrefLastYTVid = @"iBookMusic_LastYTVid";
 static NSString *const kPrefVolume = @"iBookMusic_Volume";
 static NSString *const kPrefRate = @"iBookMusic_Rate";
 static NSString *const kPrefApiKey = @"iBookMusic_VivibeKey";
@@ -286,6 +287,45 @@ static NSString *extractYouTubeVideoId(NSString *input) {
         return [s substringWithRange:[m rangeAtIndex:1]];
     }
     return nil;
+}
+
+static void collectYTVideoRenderers(id obj, NSMutableArray *outArr, NSMutableSet *seen) {
+    if (outArr.count >= 12) return;
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        NSDictionary *vr = dict[@"videoRenderer"];
+        if ([vr isKindOfClass:[NSDictionary class]]) {
+            NSString *vid = vr[@"videoId"];
+            if ([vid isKindOfClass:[NSString class]] && vid.length == 11 && ![seen containsObject:vid]) {
+                NSDictionary *titleObj = vr[@"title"];
+                NSString *title = nil;
+                if ([titleObj isKindOfClass:[NSDictionary class]]) {
+                    if ([titleObj[@"simpleText"] isKindOfClass:[NSString class]]) {
+                        title = titleObj[@"simpleText"];
+                    } else if ([titleObj[@"runs"] isKindOfClass:[NSArray class]]) {
+                        NSMutableString *ms = [NSMutableString string];
+                        for (id run in titleObj[@"runs"]) {
+                            if ([run isKindOfClass:[NSDictionary class]] && [run[@"text"] isKindOfClass:[NSString class]]) {
+                                [ms appendString:run[@"text"]];
+                            }
+                        }
+                        title = ms;
+                    }
+                }
+                if (title.length > 0) {
+                    [seen addObject:vid];
+                    [outArr addObject:@{ @"videoId": vid, @"title": title }];
+                }
+            }
+        }
+        for (id val in dict.allValues) {
+            collectYTVideoRenderers(val, outArr, seen);
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)obj) {
+            collectYTVideoRenderers(item, outArr, seen);
+        }
+    }
 }
 
 static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
@@ -669,7 +709,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self updateButtonStates];
 }
 
-- (void)playStreamURLString:(NSString *)urlStr title:(NSString *)title {
+- (void)playStreamURLString:(NSString *)urlStr title:(NSString *)title headers:(NSDictionary *)headers saveAsDirectStream:(BOOL)saveStream {
     NSURL *url = [NSURL URLWithString:urlStr];
     if (!url) {
         [self showAlert:@"iBookMusic" message:@"Link nhac khong hop le."];
@@ -679,15 +719,162 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     self.player = nil;
 
     [self configureAudioSession];
-    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
+    AVPlayerItem *item = nil;
+    if (headers.count > 0) {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ @"AVURLAssetHTTPHeaderFieldsKey": headers }];
+        item = [AVPlayerItem playerItemWithAsset:asset];
+    } else {
+        item = [AVPlayerItem playerItemWithURL:url];
+    }
     self.streamPlayer = [AVPlayer playerWithPlayerItem:item];
     self.streamPlayer.volume = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefVolume];
     [self.streamPlayer play];
     self.streamPlaying = YES;
     self.currentStreamTitle = title ?: @"Online Stream";
-    [[NSUserDefaults standardUserDefaults] setObject:urlStr forKey:kPrefStreamURL];
+    if (saveStream) {
+        [[NSUserDefaults standardUserDefaults] setObject:urlStr forKey:kPrefStreamURL];
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:kPrefLastYTVid];
+    }
     [[NSUserDefaults standardUserDefaults] setObject:self.currentStreamTitle forKey:kPrefStreamTitle];
     [self updateButtonStates];
+}
+
+- (void)playStreamURLString:(NSString *)urlStr title:(NSString *)title {
+    [self playStreamURLString:urlStr title:title headers:nil saveAsDirectStream:YES];
+}
+
+- (void)resolveAndPlayYouTubeVideoId:(NSString *)videoId title:(NSString *)title useVRClient:(BOOL)useVR {
+    if (videoId.length != 11) return;
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+
+    NSString *ua = useVR
+        ? @"com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        : @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    [req setValue:ua forHTTPHeaderField:@"User-Agent"];
+    if (!useVR) {
+        [req setValue:@"5" forHTTPHeaderField:@"X-YouTube-Client-Name"];
+        [req setValue:@"20.10.4" forHTTPHeaderField:@"X-YouTube-Client-Version"];
+    }
+
+    NSDictionary *clientDict = useVR
+        ? @{ @"clientName": @"ANDROID_VR", @"clientVersion": @"1.56.21", @"deviceMake": @"Oculus", @"deviceModel": @"Quest 3", @"osName": @"Android", @"osVersion": @"12L", @"hl": @"vi", @"gl": @"VN" }
+        : @{ @"clientName": @"IOS", @"clientVersion": @"20.10.4", @"deviceMake": @"Apple", @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.3.2.22D82", @"hl": @"vi", @"gl": @"VN" };
+    NSDictionary *body = @{ @"videoId": videoId, @"context": @{ @"client": clientDict } };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err || !data) {
+                if (!useVR) {
+                    [self resolveAndPlayYouTubeVideoId:videoId title:title useVRClient:YES];
+                } else {
+                    [self showAlert:@"YouTube truc tiep" message:[NSString stringWithFormat:@"Loi ket noi (%ld): %@", (long)err.code, err.localizedDescription ?: @"Khong ket noi duoc"]];
+                }
+                return;
+            }
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSDictionary *sd = [json isKindOfClass:[NSDictionary class]] ? json[@"streamingData"] : nil;
+            NSString *pickedUrl = nil;
+
+            if ([sd isKindOfClass:[NSDictionary class]]) {
+                NSArray *adaptive = sd[@"adaptiveFormats"];
+                if ([adaptive isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *f in adaptive) {
+                        NSString *mime = [f isKindOfClass:[NSDictionary class]] ? f[@"mimeType"] : nil;
+                        NSString *u = [f isKindOfClass:[NSDictionary class]] ? f[@"url"] : nil;
+                        if ([mime isKindOfClass:[NSString class]] && [u isKindOfClass:[NSString class]] &&
+                            [mime rangeOfString:@"audio/mp4"].location != NSNotFound) {
+                            pickedUrl = u;
+                            break;
+                        }
+                    }
+                }
+                if (!pickedUrl && [sd[@"hlsManifestUrl"] isKindOfClass:[NSString class]]) {
+                    pickedUrl = sd[@"hlsManifestUrl"];
+                }
+                if (!pickedUrl && [sd[@"formats"] isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *f in sd[@"formats"]) {
+                        NSString *u = [f isKindOfClass:[NSDictionary class]] ? f[@"url"] : nil;
+                        if ([u isKindOfClass:[NSString class]]) {
+                            pickedUrl = u;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (pickedUrl.length > 0) {
+                NSString *resolvedTitle = title;
+                if (resolvedTitle.length == 0 && [json[@"videoDetails"][@"title"] isKindOfClass:[NSString class]]) {
+                    resolvedTitle = json[@"videoDetails"][@"title"];
+                }
+                [[NSUserDefaults standardUserDefaults] setObject:videoId forKey:kPrefLastYTVid];
+                [[NSUserDefaults standardUserDefaults] removeObjectForKey:kPrefStreamURL];
+                [self playStreamURLString:pickedUrl
+                                    title:(resolvedTitle ?: [NSString stringWithFormat:@"YouTube (%@)", videoId])
+                                  headers:@{ @"User-Agent": ua }
+                       saveAsDirectStream:NO];
+                return;
+            }
+
+            if (!useVR) {
+                [self resolveAndPlayYouTubeVideoId:videoId title:title useVRClient:YES];
+                return;
+            }
+
+            NSString *reason = json[@"playabilityStatus"][@"reason"] ?: json[@"playabilityStatus"][@"status"] ?: @"Khong lay duoc luong audio";
+            [self showAlert:@"YouTube truc tiep" message:[NSString stringWithFormat:@"Khong phat duoc video nay: %@", reason]];
+        });
+    }];
+    [task resume];
+}
+
+- (void)searchYouTubeDirect:(NSString *)query {
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/search?prettyPrint=false"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36" forHTTPHeaderField:@"User-Agent"];
+    NSDictionary *body = @{
+        @"query": query,
+        @"context": @{ @"client": @{ @"clientName": @"WEB", @"clientVersion": @"2.20250301.00.00", @"hl": @"vi", @"gl": @"VN" } }
+    };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err || !data) {
+                [self showAlert:@"YouTube truc tiep" message:[NSString stringWithFormat:@"Loi tim kiem (%ld): %@", (long)err.code, err.localizedDescription ?: @"Khong ket noi duoc"]];
+                return;
+            }
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSMutableArray *results = [NSMutableArray array];
+            NSMutableSet *seen = [NSMutableSet set];
+            collectYTVideoRenderers(json, results, seen);
+            if (results.count == 0) {
+                [self showAlert:@"YouTube" message:@"Khong tim thay video nao. Thu tu khoa khac."];
+                return;
+            }
+            UIAlertController *sheet = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"YouTube: %@", query]
+                                                                           message:@"Chon bai de phat truc tiep"
+                                                                    preferredStyle:UIAlertControllerStyleActionSheet];
+            NSUInteger cap = MIN((NSUInteger)10, results.count);
+            for (NSUInteger i = 0; i < cap; i++) {
+                NSDictionary *it = results[i];
+                NSString *name = it[@"title"];
+                NSString *vid = it[@"videoId"];
+                [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                    [self resolveAndPlayYouTubeVideoId:vid title:name useVRClient:NO];
+                }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
+            [self presentSheet:sheet fromView:self.musicBtn];
+        });
+    }];
+    [task resume];
 }
 
 - (void)streamDidFinish:(NSNotification *)note {
@@ -731,9 +918,15 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         [self playTrackNamed:pick];
         return;
     }
+    NSString *savedYTVid = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefLastYTVid];
+    if (savedYTVid.length == 11) {
+        NSString *st = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamTitle] ?: @"YouTube";
+        [self resolveAndPlayYouTubeVideoId:savedYTVid title:st useVRClient:NO];
+        return;
+    }
     NSString *savedStream = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamURL];
     if (savedStream.length > 0) {
-        NSString *st = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamTitle] ?: @"YouTube";
+        NSString *st = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamTitle] ?: @"Online";
         [self playStreamURLString:savedStream title:st];
         return;
     }
@@ -758,8 +951,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
             [self showAlert:@"YouTube" message:@"Khong tim thay Video ID hop le trong link."];
             return;
         }
-        NSString *streamUrl = [NSString stringWithFormat:@"%@/yt/%@.m4a", kRadioProxyBase, vid];
-        [self playStreamURLString:streamUrl title:[NSString stringWithFormat:@"YouTube (%@)", vid]];
+        [self resolveAndPlayYouTubeVideoId:vid title:nil useVRClient:NO];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
@@ -777,7 +969,11 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [ac addAction:[UIAlertAction actionWithTitle:@"Tim" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *q = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (q.length == 0) return;
-        [self searchMusicQuery:q source:src];
+        if ([src isEqualToString:@"yt"]) {
+            [self searchYouTubeDirect:q];
+        } else {
+            [self searchMusicQuery:q source:src];
+        }
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
