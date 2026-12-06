@@ -15,16 +15,16 @@ Author: ntdat911
 Name: Bat Thu Vo Chuong
 
 Package: com.ntdat911.ibookmusic
-Version: 1.5.0
+Version: 1.5.1
 Architecture: iphoneos-arm
 Maintainer: ntdat911
 Installed-Size: 256
 Depends: mobilesubstrate, firmware (>= 8.0)
-Filename: debs/com.ntdat911.ibookmusic_1.5.0_iphoneos-arm.deb
-Size: 81842
-MD5sum: bc658a504a1fd20a5e111d857a237be7
-SHA1: 8067c2dcd0f3b1892615dc27797d08b9c300d162
-SHA256: 862f75c4e08a4bc129fd1a0cce97ec5b4b1eb33d32daecf674b89652e63ed799
+Filename: debs/com.ntdat911.ibookmusic_1.5.1_iphoneos-arm.deb
+Size: 86072
+MD5sum: 288803041673405f0bf4b6eebff1b7ae
+SHA1: d29c305271687318f6e9c008ea98d71b2869de82
+SHA256: 31edf2cd3350cfb619e9878e34cde32f8c61ccec1a968d325e301b27eb1b444f
 Section: Tweaks
 Description: Background music player and PDF/EPUB TTS reader for iBooks on iOS 8.4
 Author: ntdat911
