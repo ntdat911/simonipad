@@ -1,25 +1,25 @@
 Architectures: iphoneos-arm
 Codename: ios
 Components: main
-Date: Sun, 06 Dec 2026 11:50:02 +0000
+Date: Sun, 06 Dec 2026 12:48:40 +0000
 Description: Simon iPad 32-bit Cydia Repository (iOS 8.4)
 Label: Simon iPad
 Origin: Simon iPad Repo
 Suite: stable
 Version: 1.0
 MD5Sum:
- 657aabc41477a63c0626c1baa02cf6d6             1550 Packages
- 389ee137efa8fac19b572baa388ec027              867 Packages.bz2
- 0347cf9e66616a3338f741a5ed08b3cc              773 Packages.gz
+ 3fb7c5e5dc560852842b9f913bd23cd4             2079 Packages
+ 5296888a9f76f5d1b9d593cc10e4d624             1064 Packages.bz2
+ fa195ec630f76c38e3fd8e6f9475b75b              960 Packages.gz
 SHA1:
- e9d335ab56b0ca50e4cee8aacc4780680be5650a             1550 Packages
- 9c4c63cd3ec7b4bf64918f935a0aa392b31ebdfe              867 Packages.bz2
- 674fbda3df9b1385ef53059cbe2dd461c6b0a75d              773 Packages.gz
+ 2edf258116c9cd5e2abc2503224a6dffec083dcd             2079 Packages
+ be8c8e5b7b717cc8e8ae3747b91e7f925432d03c             1064 Packages.bz2
+ 06f9e6fae653ed41eb2b643ea4f51304fc1673f2              960 Packages.gz
 SHA256:
- 44d8287c46f84f4c69393d74822813f365630f6ac99fef97d7317969b321eb80             1550 Packages
- 07be22b50f8b3c1bbe2b7cc229ef8077d455c0c72d99f47e58d1a083324a6f13              867 Packages.bz2
- e7ed08e870cc9f45d2a407e0c362823bd1e5cea1b343611bdd7300966ac1ef82              773 Packages.gz
+ 32596c193c87e24c2e5d169fd9a3d66607ab02582e5a3e1433360fadc4272570             2079 Packages
+ 8fd5dc8e3e995a1822263f8600a717040e7cf4e91de1b3e014068765f2c225a8             1064 Packages.bz2
+ 4c0023dfb1c4e1873c4d39ebf9dcf27032e8e8aa00e6e7f56ae00ea8fd115fdf              960 Packages.gz
 SHA512:
- 759cb218f5233a35c2aacdace46424d238e6d20bd2c7ecc321c3916e41fc9d44a376def398e8325b8ce71e7c4b80edae050ebda23fc072201de9109e968c8c22             1550 Packages
- e7d7a9a3903fdc404177a82eb9f7851f9374c56c154cfd326568a21e160c748dd82b84659703aee95fcb28f3de39ca638e6e4e8f0c943adb2f1aff4b3df01631              867 Packages.bz2
- fb79249d827c7aec816acfce97b6c492f59ca328be6a0c00b914ec94713c7f1f78b6c944e5bd3e9ace06153df6a622aa9f4f68aa1eebe98aa7259b65d25577ac              773 Packages.gz
+ 1d7fbc81c55ff7d1a3a6e9e4e09f8a74dd2d7d3e79e1dfe7402321c25a1153747c9f41ed4be8fbe7a39dfcb56105d3ceb98876490e3d329b85bff1384d90b8ed             2079 Packages
+ c5e558a696b2077b46b456188594946c85e1956adef56f6fecca2c1146b4c189a03a1c201af8a6f7ddfe3094a0348d86672dd10fb959d4e1b517d106eadf61aa             1064 Packages.bz2
+ 30f0aa23df267d9ea193038543f2afa9952a56ab602081d38edd44198aaaa9ec6e044e3bec595bfe21f49e64309110f2950f0a312e699e5f0ebaeb886227d2a7              960 Packages.gz
