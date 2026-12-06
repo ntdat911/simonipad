@@ -9,10 +9,11 @@ static NSString *const kTTSProxyBase = @"http://simonradio-proxy.simon-x-smg.wor
 static NSString *const kVivibeWorkerBase = @"http://simon-vivibe-tts.simon-x-smg.workers.dev/tts.mp3";
 static NSString *const kPrefTrack = @"iBookMusic_Track";
 static NSString *const kPrefVolume = @"iBookMusic_Volume";
-static NSString *const kPrefVoice = @"iBookMusic_Voice";
 static NSString *const kPrefRate = @"iBookMusic_Rate";
 static NSString *const kPrefApiKey = @"iBookMusic_VivibeKey";
 static NSString *const kPrefVivibeVoice = @"iBookMusic_VivibeVoice";
+static NSString *const kPrefAutoPage = @"iBookMusic_AutoPage";       // YES: lat trang la doc trang do
+static NSString *const kPrefBookmarks = @"iBookMusic_Bookmarks";     // NSDictionary<textKey, @(chunkIndex)>
 
 // Private CoreGraphics PDF text symbols present in iOS 8-10 CoreGraphics.framework
 typedef const void *CGPDFTextStringRef;
@@ -23,9 +24,34 @@ typedef void (*fn_CGPDFTextStringRelease)(CGPDFTextStringRef);
 
 static id gPDFLock = nil;
 static CGPDFPageRef gLastPDFPage = NULL;
+static size_t gLastPDFPageNumber = 0;
+
+@interface IBMController : NSObject <AVAudioPlayerDelegate>
+@property (nonatomic, strong) UIView *pillView;
+@property (nonatomic, strong) UIButton *musicBtn;
+@property (nonatomic, strong) UIButton *readBtn;
+@property (nonatomic, strong) AVAudioPlayer *player;
+@property (nonatomic, strong) AVAudioPlayer *ttsPlayer;
+@property (nonatomic, strong) NSArray *ttsChunks;
+@property (nonatomic, copy) NSString *currentTextKey;
+@property (nonatomic, assign) NSUInteger ttsIndex;
+@property (nonatomic, assign) NSUInteger ttsSessionId;
+@property (nonatomic, assign) BOOL ttsActive;
+@property (nonatomic, assign) BOOL ttsPaused;
+@property (nonatomic, strong) NSData *prefetchedData;
+@property (nonatomic, assign) NSUInteger prefetchedIndex;
+@property (nonatomic, strong) NSURLSession *urlSession;
+@property (nonatomic, strong) NSTimer *fadeTimer;
+@property (nonatomic, strong) NSTimer *pageDebounceTimer;
++ (instancetype)shared;
+- (void)attachOverlay;
+- (void)onPDFPageChanged:(size_t)pageNum;
+@end
 
 static void (*orig_CGContextDrawPDFPage)(CGContextRef, CGPDFPageRef);
 static void hook_CGContextDrawPDFPage(CGContextRef c, CGPDFPageRef page) {
+    BOOL pageChanged = NO;
+    size_t newPageNum = 0;
     if (c && page) {
         CGRect clip = CGContextGetClipBoundingBox(c);
         BOOL isReadingSize = (CGRectGetWidth(clip) >= 180.0 || CGRectGetHeight(clip) >= 180.0);
@@ -36,11 +62,21 @@ static void hook_CGContextDrawPDFPage(CGContextRef c, CGPDFPageRef page) {
                     CGPDFPageRef old = gLastPDFPage;
                     gLastPDFPage = page;
                     if (old) CGPDFPageRelease(old);
+                    newPageNum = CGPDFPageGetPageNumber(page);
+                    if (isReadingSize && newPageNum != gLastPDFPageNumber) {
+                        gLastPDFPageNumber = newPageNum;
+                        pageChanged = YES;
+                    }
                 }
             }
         }
     }
     orig_CGContextDrawPDFPage(c, page);
+    if (pageChanged) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[IBMController shared] onPDFPageChanged:newPageNum];
+        });
+    }
 }
 
 static NSString *extractTextFromPDFPage(CGPDFPageRef page) {
@@ -105,6 +141,12 @@ static NSString *normalizeSpeechText(NSString *raw) {
     return s.length > 0 ? s : nil;
 }
 
+static NSString *textFingerprint(NSString *text) {
+    if (text.length == 0) return @"";
+    NSString *head = [text substringToIndex:MIN((NSUInteger)80, text.length)];
+    return [NSString stringWithFormat:@"%lu_%lu", (unsigned long)text.length, (unsigned long)[head hash]];
+}
+
 static NSString *strictURLEncode(NSString *str) {
     static NSCharacterSet *allowed = nil;
     static dispatch_once_t onceToken;
@@ -145,26 +187,6 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     return chunks;
 }
 
-@interface IBMController : NSObject <AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate>
-@property (nonatomic, strong) UIView *pillView;
-@property (nonatomic, strong) UIButton *musicBtn;
-@property (nonatomic, strong) UIButton *readBtn;
-@property (nonatomic, strong) AVAudioPlayer *player;
-@property (nonatomic, strong) AVSpeechSynthesizer *synthesizer;
-@property (nonatomic, strong) AVAudioPlayer *ttsPlayer;
-@property (nonatomic, strong) NSArray *ttsChunks;
-@property (nonatomic, assign) NSUInteger ttsIndex;
-@property (nonatomic, assign) NSUInteger ttsSessionId;
-@property (nonatomic, assign) BOOL ttsActive;
-@property (nonatomic, assign) BOOL ttsPaused;
-@property (nonatomic, strong) NSData *prefetchedData;
-@property (nonatomic, assign) NSUInteger prefetchedIndex;
-@property (nonatomic, strong) NSURLSession *urlSession;
-@property (nonatomic, strong) NSTimer *fadeTimer;
-+ (instancetype)shared;
-- (void)attachOverlay;
-@end
-
 @implementation IBMController
 
 + (instancetype)shared {
@@ -179,17 +201,15 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _synthesizer = [[AVSpeechSynthesizer alloc] init];
-        _synthesizer.delegate = self;
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        cfg.timeoutIntervalForRequest = 15.0;
+        cfg.timeoutIntervalForRequest = 20.0;
         _urlSession = [NSURLSession sessionWithConfiguration:cfg];
 
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         if (![ud objectForKey:kPrefVolume]) [ud setFloat:0.4f forKey:kPrefVolume];
-        if (![ud objectForKey:kPrefVoice]) [ud setObject:@"vi-VN" forKey:kPrefVoice];
         if (![ud objectForKey:kPrefRate]) [ud setFloat:1.0f forKey:kPrefRate];
         if (![ud objectForKey:kPrefVivibeVoice]) [ud setObject:@"my_review" forKey:kPrefVivibeVoice];
+        if (![ud objectForKey:kPrefAutoPage]) [ud setBool:NO forKey:kPrefAutoPage];
         [[NSFileManager defaultManager] createDirectoryAtPath:kMusicDir
                                   withIntermediateDirectories:YES
                                                    attributes:nil
@@ -326,11 +346,44 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self.musicBtn setTitleColor:(playing ? [UIColor colorWithRed:0.3 green:0.9 blue:0.4 alpha:1.0] : [UIColor whiteColor])
                         forState:UIControlStateNormal];
 
-    BOOL speaking = (self.synthesizer.isSpeaking && !self.synthesizer.isPaused) || (self.ttsActive && !self.ttsPaused);
+    BOOL speaking = (self.ttsActive && !self.ttsPaused);
     [self.readBtn setTitle:(speaking ? @"R*" : @"R") forState:UIControlStateNormal];
     [self.readBtn setTitleColor:(speaking ? [UIColor colorWithRed:0.35 green:0.75 blue:1.0 alpha:1.0] : [UIColor whiteColor])
                        forState:UIControlStateNormal];
 }
+
+#pragma mark - Bookmarks (Resume from last stopped sentence)
+
+- (void)saveBookmarkForKey:(NSString *)key index:(NSUInteger)idx {
+    if (key.length == 0) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *bm = [[ud dictionaryForKey:kPrefBookmarks] mutableCopy] ?: [NSMutableDictionary dictionary];
+    // ponytail: keep up to 30 page bookmarks in NSUserDefaults; move to file if tracking hundreds of books
+    if (bm.count > 30 && !bm[key]) {
+        [bm removeObjectForKey:bm.allKeys.firstObject];
+    }
+    bm[key] = @(idx);
+    [ud setObject:bm forKey:kPrefBookmarks];
+}
+
+- (NSUInteger)savedBookmarkForKey:(NSString *)key {
+    if (key.length == 0) return 0;
+    NSDictionary *bm = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefBookmarks];
+    NSNumber *n = bm[key];
+    return n ? n.unsignedIntegerValue : 0;
+}
+
+- (void)clearBookmarkForKey:(NSString *)key {
+    if (key.length == 0) return;
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *bm = [[ud dictionaryForKey:kPrefBookmarks] mutableCopy];
+    if (bm && bm[key]) {
+        [bm removeObjectForKey:key];
+        [ud setObject:bm forKey:kPrefBookmarks];
+    }
+}
+
+#pragma mark - Background Music
 
 - (NSArray *)musicFiles {
     NSArray *items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:kMusicDir error:nil];
@@ -437,6 +490,8 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [self presentSheet:ac fromView:self.musicBtn];
 }
 
+#pragma mark - Book Text Extraction & Page Turn Auto-Read
+
 - (NSString *)extractCurrentBookText {
     // 1. EPUB via active UIWebView
     NSMutableArray *webs = [NSMutableArray array];
@@ -465,20 +520,40 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     return nil;
 }
 
-#pragma mark - Vietnamese HTTP MP3 TTS (Google TTS via Worker HTTP proxy)
+- (void)onPDFPageChanged:(size_t)pageNum {
+    BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
+    if (!autoPage) return;
+    // Debounce 0.45s so fast page flipping does not trigger intermediate pages
+    [self.pageDebounceTimer invalidate];
+    self.pageDebounceTimer = [NSTimer scheduledTimerWithTimeInterval:0.45
+                                                              target:self
+                                                            selector:@selector(handleDebouncedPageTurn)
+                                                            userInfo:nil
+                                                             repeats:NO];
+}
 
-- (NSURL *)ttsURLForChunk:(NSString *)chunk lang:(NSString *)tl {
+- (void)handleDebouncedPageTurn {
+    BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
+    if (!autoPage) return;
+    // Only auto-read new page if reader is currently active (not manually paused/stopped)
+    if (!self.ttsActive || self.ttsPaused) return;
+    [self startReadingCurrentPageFromBeginning:YES silentIfEmpty:YES];
+}
+
+#pragma mark - Vietnamese Online TTS (Vivibe Worker + Google TTS fallback)
+
+- (NSURL *)ttsURLForChunk:(NSString *)chunk {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     NSString *apiKey = [[ud stringForKey:kPrefApiKey] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (apiKey.length > 0 && [tl isEqualToString:@"vi"]) {
+    if (apiKey.length > 0) {
         NSString *v = [ud stringForKey:kPrefVivibeVoice] ?: @"my_review";
         NSString *full = [NSString stringWithFormat:@"%@?q=%@&voice=%@&speed=0.9&key=%@",
                           kVivibeWorkerBase, strictURLEncode(chunk), strictURLEncode(v), strictURLEncode(apiKey)];
         return [NSURL URLWithString:full];
     }
     NSString *gUrl = [NSString stringWithFormat:
-                      @"https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=%@&q=%@",
-                      tl, strictURLEncode(chunk)];
+                      @"https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=vi&q=%@",
+                      strictURLEncode(chunk)];
     NSString *full = [kTTSProxyBase stringByAppendingString:strictURLEncode(gUrl)];
     return [NSURL URLWithString:full];
 }
@@ -488,7 +563,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
         if (cb) cb(nil);
         return;
     }
-    NSURL *url = [self ttsURLForChunk:self.ttsChunks[idx] lang:@"vi"];
+    NSURL *url = [self ttsURLForChunk:self.ttsChunks[idx]];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     [req setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
     NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
@@ -508,15 +583,15 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 - (void)playTTSData:(NSData *)data session:(NSUInteger)sid {
     if (sid != self.ttsSessionId || !self.ttsActive) return;
     if (!data) {
-        [self stopAllTTS];
-        [self showAlert:@"Loi doc tieng Viet" message:@"Can Wi-Fi de tai giong doc tieng Viet."];
+        [self stopTTSKeepBookmark:YES];
+        [self showAlert:@"Loi tai giong doc" message:@"Kiem tra Wi-Fi hoac API Key Vivibe."];
         return;
     }
     [self configureAudioSession];
     NSError *err = nil;
     self.ttsPlayer = [[AVAudioPlayer alloc] initWithData:data error:&err];
     if (err || !self.ttsPlayer) {
-        [self stopAllTTS];
+        [self stopTTSKeepBookmark:YES];
         return;
     }
     self.ttsPlayer.delegate = self;
@@ -525,12 +600,13 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     if (rate < 0.7f || rate > 1.8f) rate = 1.0f;
     self.ttsPlayer.rate = rate;
     [self.ttsPlayer prepareToPlay];
+    [self saveBookmarkForKey:self.currentTextKey index:self.ttsIndex];
     if (!self.ttsPaused) {
         [self.ttsPlayer play];
     }
     [self updateButtonStates];
 
-    // Prefetch next chunk while current plays
+    // Prefetch next sentence while current plays
     NSUInteger nextIdx = self.ttsIndex + 1;
     if (nextIdx < self.ttsChunks.count) {
         [self fetchChunkAtIndex:nextIdx session:sid completion:^(NSData *nextData) {
@@ -545,7 +621,9 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 - (void)playNextHTTPChunk {
     NSUInteger sid = self.ttsSessionId;
     if (!self.ttsActive || self.ttsIndex >= self.ttsChunks.count) {
-        [self stopAllTTS];
+        // Finished whole page -> clear bookmark so next time starts fresh
+        [self clearBookmarkForKey:self.currentTextKey];
+        [self stopTTSKeepBookmark:NO];
         return;
     }
     if (self.prefetchedData && self.prefetchedIndex == self.ttsIndex) {
@@ -568,7 +646,10 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     });
 }
 
-- (void)stopAllTTS {
+- (void)stopTTSKeepBookmark:(BOOL)keepBookmark {
+    if (keepBookmark && self.currentTextKey.length > 0 && self.ttsChunks.count > 0 && self.ttsIndex < self.ttsChunks.count) {
+        [self saveBookmarkForKey:self.currentTextKey index:self.ttsIndex];
+    }
     self.ttsSessionId++;
     self.ttsActive = NO;
     self.ttsPaused = NO;
@@ -576,10 +657,43 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     self.ttsPlayer = nil;
     self.ttsChunks = nil;
     self.prefetchedData = nil;
-    if (self.synthesizer.isSpeaking) {
-        [self.synthesizer stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-    }
     [self updateButtonStates];
+}
+
+- (void)startReadingCurrentPageFromBeginning:(BOOL)fromStart silentIfEmpty:(BOOL)silent {
+    NSString *text = [self extractCurrentBookText];
+    if (!text) {
+        if (!silent) {
+            [self showAlert:@"Khong doc duoc" message:@"Mo trang sach truoc.\nLuu y: PDF dang anh scan khong co lop chu."];
+        }
+        return;
+    }
+
+    NSString *key = textFingerprint(text);
+    NSString *apiKey = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefApiKey];
+    NSUInteger chunkMax = (apiKey.length > 0) ? 280 : 180;
+    NSArray *chunks = splitIntoTTSChunks(text, chunkMax);
+    if (chunks.count == 0) return;
+
+    NSUInteger startIdx = 0;
+    if (fromStart) {
+        [self clearBookmarkForKey:key];
+    } else {
+        NSUInteger saved = [self savedBookmarkForKey:key];
+        if (saved < chunks.count) startIdx = saved;
+    }
+
+    self.ttsSessionId++;
+    [self.ttsPlayer stop];
+    self.ttsPlayer = nil;
+    self.currentTextKey = key;
+    self.ttsChunks = chunks;
+    self.ttsIndex = startIdx;
+    self.prefetchedData = nil;
+    self.ttsActive = YES;
+    self.ttsPaused = NO;
+    [self updateButtonStates];
+    [self playNextHTTPChunk];
 }
 
 - (void)toggleRead {
@@ -587,85 +701,70 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 
     if (self.ttsActive) {
         if (self.ttsPaused) {
+            // Check if user flipped to a different page while paused
+            BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
+            if (autoPage) {
+                NSString *nowText = [self extractCurrentBookText];
+                NSString *nowKey = textFingerprint(nowText);
+                if (nowKey.length > 0 && ![nowKey isEqualToString:self.currentTextKey]) {
+                    [self startReadingCurrentPageFromBeginning:YES silentIfEmpty:NO];
+                    return;
+                }
+            }
+            // Resume exact audio position (or re-fetch current chunk if player cleared)
             self.ttsPaused = NO;
             [self configureAudioSession];
-            [self.ttsPlayer play];
+            if (self.ttsPlayer) {
+                [self.ttsPlayer play];
+                [self updateButtonStates];
+            } else {
+                [self playNextHTTPChunk];
+            }
         } else {
             self.ttsPaused = YES;
             [self.ttsPlayer pause];
+            [self saveBookmarkForKey:self.currentTextKey index:self.ttsIndex];
+            [self updateButtonStates];
         }
-        [self updateButtonStates];
         return;
     }
 
-    if (self.synthesizer.isSpeaking) {
-        if (self.synthesizer.isPaused) {
-            [self configureAudioSession];
-            [self.synthesizer continueSpeaking];
-        } else {
-            [self.synthesizer pauseSpeakingAtBoundary:AVSpeechBoundaryWord];
-        }
-        [self updateButtonStates];
-        return;
-    }
-
-    NSString *text = [self extractCurrentBookText];
-    if (!text) {
-        [self showAlert:@"Khong doc duoc" message:@"Mo trang sach truoc.\nLuu y: PDF dang anh scan khong co lop chu."];
-        return;
-    }
-
-    NSString *voiceCode = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefVoice] ?: @"vi-VN";
-    if ([voiceCode hasPrefix:@"vi"]) {
-        self.ttsSessionId++;
-        NSString *apiKey = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefApiKey];
-        NSUInteger chunkMax = (apiKey.length > 0) ? 280 : 180;
-        self.ttsChunks = splitIntoTTSChunks(text, chunkMax);
-        self.ttsIndex = 0;
-        self.prefetchedData = nil;
-        self.ttsActive = YES;
-        self.ttsPaused = NO;
-        [self updateButtonStates];
-        [self playNextHTTPChunk];
-        return;
-    }
-
-    [self configureAudioSession];
-    AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
-    AVSpeechSynthesisVoice *voice = [AVSpeechSynthesisVoice voiceWithLanguage:voiceCode];
-    if (voice) utt.voice = voice;
-    float mult = [[NSUserDefaults standardUserDefaults] floatForKey:kPrefRate];
-    if (mult < 0.7f || mult > 1.8f) mult = 1.0f;
-    utt.rate = MIN(AVSpeechUtteranceMaximumSpeechRate, MAX(AVSpeechUtteranceMinimumSpeechRate, 0.25f * mult));
-    [self.synthesizer speakUtterance:utt];
-    [self updateButtonStates];
+    // Stopped/fresh start: always resume from saved bookmark if available (unless user explicitly resets)
+    [self startReadingCurrentPageFromBeginning:NO silentIfEmpty:NO];
 }
 
 - (void)readLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     [self bumpAlpha];
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Doc sach (TTS)"
-                                                                message:@"Chon toc do / giong doc"
+    BOOL autoPage = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefAutoPage];
+    NSString *modeLabel = autoPage
+        ? @"Che do: Lat trang la doc [DANG BAT]"
+        : @"Che do: Doc tiep tu diem dung [DANG BAT]";
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Doc sach (Vivibe)"
+                                                                message:modeLabel
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
-    if (self.synthesizer.isSpeaking || self.ttsActive) {
-        [ac addAction:[UIAlertAction actionWithTitle:@"Dung doc han" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            [self stopAllTTS];
+    if (self.ttsActive) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"Dung doc (luu diem dung)" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            [self stopTTSKeepBookmark:YES];
         }]];
     }
-    [ac addAction:[UIAlertAction actionWithTitle:@"Tieng Viet (Vivibe / Online)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [[NSUserDefaults standardUserDefaults] setObject:@"vi-VN" forKey:kPrefVoice];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Doc lai tu dau trang nay" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self startReadingCurrentPageFromBeginning:YES silentIfEmpty:NO];
     }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Nhap API Key Vivibe..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [self promptVivibeApiKey];
+    [ac addAction:[UIAlertAction actionWithTitle:(autoPage ? @"Chuyen: Doc tiep tu diem dung" : @"Chuyen: Lat trang nao doc trang do")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+        [[NSUserDefaults standardUserDefaults] setBool:!autoPage forKey:kPrefAutoPage];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Chon giong Vivibe..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self showVivibeVoicePicker];
     }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Tieng Anh (Offline en-US)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [[NSUserDefaults standardUserDefaults] setObject:@"en-US" forKey:kPrefVoice];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Nhap API Key Vivibe..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self promptVivibeApiKey];
     }]];
-    NSDictionary *rates = @{ @"Cham (0.85x)": @0.85f, @"Vua (1.0x)": @1.0f, @"Nhanh (1.25x)": @1.25f, @"Rat nhanh (1.5x)": @1.5f };
-    for (NSString *k in @[ @"Cham (0.85x)", @"Vua (1.0x)", @"Nhanh (1.25x)", @"Rat nhanh (1.5x)" ]) {
+    NSDictionary *rates = @{ @"Toc do 0.85x": @0.85f, @"Toc do 1.0x": @1.0f, @"Toc do 1.25x": @1.25f, @"Toc do 1.5x": @1.5f };
+    for (NSString *k in @[ @"Toc do 0.85x", @"Toc do 1.0x", @"Toc do 1.25x", @"Toc do 1.5x" ]) {
         NSNumber *val = rates[k];
         [ac addAction:[UIAlertAction actionWithTitle:k style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [[NSUserDefaults standardUserDefaults] setFloat:val.floatValue forKey:kPrefRate];
@@ -680,7 +779,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     UIViewController *vc = [self topViewController];
     if (!vc) return;
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Vivibe API Key"
-                                                                message:@"Dan API Key cua simon-vivibe-tts (de trong de dung Google TTS)"
+                                                                message:@"Dan API Key cua simon-vivibe-tts"
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"sk-simon-...";
@@ -691,7 +790,6 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [ac addAction:[UIAlertAction actionWithTitle:@"Luu" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         NSString *val = [ac.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
         [[NSUserDefaults standardUserDefaults] setObject:val forKey:kPrefApiKey];
-        [[NSUserDefaults standardUserDefaults] setObject:@"vi-VN" forKey:kPrefVoice];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
@@ -699,7 +797,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 
 - (void)showVivibeVoicePicker {
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Giong Vivibe"
-                                                                message:@"Can nhap API Key truoc"
+                                                                message:@"Chon giong doc sach"
                                                          preferredStyle:UIAlertControllerStyleActionSheet];
     NSArray *items = @[
         @[ @"My Review (cham)", @"my_review" ],
@@ -712,23 +810,10 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     for (NSArray *pair in items) {
         [ac addAction:[UIAlertAction actionWithTitle:pair[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             [[NSUserDefaults standardUserDefaults] setObject:pair[1] forKey:kPrefVivibeVoice];
-            [[NSUserDefaults standardUserDefaults] setObject:@"vi-VN" forKey:kPrefVoice];
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
     [self presentSheet:ac fromView:self.readBtn];
-}
-
-- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self updateButtonStates];
-    });
-}
-
-- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didCancelSpeechUtterance:(AVSpeechSynthesizer *)utterance {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self updateButtonStates];
-    });
 }
 
 @end
