@@ -15,11 +15,21 @@ static NSString *const kPrefTrack = @"iBookMusic_Track";
 static NSString *const kPrefStreamURL = @"iBookMusic_StreamURL";
 static NSString *const kPrefStreamTitle = @"iBookMusic_StreamTitle";
 static NSString *const kPrefLastYTVid = @"iBookMusic_LastYTVid";
+static NSString *const kPrefYTRefresh = @"iBookMusic_YTRefreshToken";
+static NSString *const kPrefYTAccess = @"iBookMusic_YTAccessToken";
+static NSString *const kPrefYTExp = @"iBookMusic_YTAccessExp";
 static NSString *const kPrefVolume = @"iBookMusic_Volume";
 static NSString *const kPrefRate = @"iBookMusic_Rate";
 static NSString *const kPrefApiKey = @"iBookMusic_VivibeKey";
 static NSString *const kPrefVivibeVoice = @"iBookMusic_VivibeVoice";
 static NSString *const kPrefAutoPage = @"iBookMusic_AutoPage";
+
+// Public YouTube TV OAuth client (same as rustypipe / ipad-tube)
+static NSString *const kYTOAuthClientId = @"861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com";
+static NSString *const kYTOAuthClientSecret = @"SboVhoG9s0rNafixCSGGKXAT";
+static NSString *const kYTTvUA = @"Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)";
+static NSString *const kYTVisionUA = @"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+static NSString *const kYTIosUA = @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
 // Private CoreGraphics PDF text symbols present in iOS 8-10 CoreGraphics.framework
 typedef const void *CGPDFTextStringRef;
@@ -99,7 +109,9 @@ static BOOL isAppleIDSignInPopup(NSString *title, NSString *msg) {
 @property (nonatomic, strong) NSDictionary *streamHeaders;
 @property (nonatomic, copy) NSString *pendingYTVideoId;
 @property (nonatomic, copy) NSString *pendingYTTitle;
-@property (nonatomic, assign) BOOL pendingYTUsedVR;
+@property (nonatomic, assign) NSInteger pendingYTStage;
+@property (nonatomic, copy) NSString *ytVisitorData;
+@property (nonatomic, assign) NSTimeInterval ytVisitorFetchedAt;
 @property (nonatomic, assign) BOOL streamPlaying;
 @property (nonatomic, copy) NSString *currentStreamTitle;
 @property (nonatomic, strong) AVAudioPlayer *ttsPlayer;
@@ -784,22 +796,22 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
                 [self startStreamCandidateAtIndex:nextIdx];
                 return;
             }
-            if (self.pendingYTVideoId.length == 11 && !self.pendingYTUsedVR) {
+            if (self.pendingYTVideoId.length == 11 && self.pendingYTStage < 2) {
                 NSString *vid = self.pendingYTVideoId;
                 NSString *t = self.pendingYTTitle;
+                NSInteger nextStage = self.pendingYTStage + 1;
                 [self clearStreamObserver];
-                [self resolveAndPlayYouTubeVideoId:vid title:t useVRClient:YES];
+                [self resolveYouTubeVideoId:vid title:t stage:nextStage];
                 return;
             }
             [self stopAllMusic];
-            [self showAlert:@"Loi phat nhac"
-                    message:[NSString stringWithFormat:@"AVPlayer khong phat duoc (%ld): %@",
-                             (long)err.code, err.localizedDescription ?: @"Stream loi / bi chan"]];
+            [self showYouTubeErrorAlert:[NSString stringWithFormat:@"AVPlayer khong phat duoc (%ld): %@",
+                                         (long)err.code, err.localizedDescription ?: @"Stream loi / bi chan"]];
         }
     });
 }
 
-- (void)playStreamCandidates:(NSArray *)urls title:(NSString *)title headers:(NSDictionary *)headers saveAsDirectStream:(BOOL)saveStream videoId:(NSString *)vid usedVR:(BOOL)usedVR {
+- (void)playStreamCandidates:(NSArray *)urls title:(NSString *)title headers:(NSDictionary *)headers saveAsDirectStream:(BOOL)saveStream videoId:(NSString *)vid stage:(NSInteger)stage {
     if (urls.count == 0) {
         [self showAlert:@"iBookMusic" message:@"Khong co link nhac hop le."];
         return;
@@ -811,7 +823,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     self.streamHeaders = headers;
     self.pendingYTVideoId = vid;
     self.pendingYTTitle = title;
-    self.pendingYTUsedVR = usedVR;
+    self.pendingYTStage = stage;
     self.currentStreamTitle = title ?: @"Online Stream";
 
     if (saveStream) {
@@ -824,38 +836,331 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
 
 - (void)playStreamURLString:(NSString *)urlStr title:(NSString *)title {
     if (urlStr.length == 0) return;
-    [self playStreamCandidates:@[ urlStr ] title:title headers:nil saveAsDirectStream:YES videoId:nil usedVR:YES];
+    [self playStreamCandidates:@[ urlStr ] title:title headers:nil saveAsDirectStream:YES videoId:nil stage:99];
 }
 
-- (void)resolveAndPlayYouTubeVideoId:(NSString *)videoId title:(NSString *)title useVRClient:(BOOL)useVR {
-    if (videoId.length != 11) return;
-    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"];
+#pragma mark - YouTube TV OAuth (google.com/device) & Visitor ID (ipad-tube / rustypipe)
+
+- (BOOL)isYouTubeSignedIn {
+    NSString *rt = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefYTRefresh];
+    return rt.length > 10;
+}
+
+- (void)showYouTubeErrorAlert:(NSString *)msg {
+    UIViewController *vc = [self topViewController];
+    if (!vc) return;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"YouTube"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    if (![self isYouTubeSignedIn]) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"Dang nhap YouTube (Ma TV)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self startYouTubeTVLogin];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)fetchYTVisitorData:(void (^)(NSString *vd))cb {
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (self.ytVisitorData.length > 0 && (now - self.ytVisitorFetchedAt) < 21600.0) {
+        if (cb) cb(self.ytVisitorData);
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.HTTPMethod = @"POST";
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kYTVisionUA forHTTPHeaderField:@"User-Agent"];
+    NSDictionary *body = @{ @"context": @{ @"client": @{ @"clientName": @"WEB", @"clientVersion": @"2.20251120.01.00", @"hl": @"vi", @"gl": @"VN" } } };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
-    NSString *ua = useVR
-        ? @"com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-        : @"com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-    [req setValue:ua forHTTPHeaderField:@"User-Agent"];
-    if (!useVR) {
-        [req setValue:@"5" forHTTPHeaderField:@"X-YouTube-Client-Name"];
-        [req setValue:@"20.10.4" forHTTPHeaderField:@"X-YouTube-Client-Version"];
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *vd = nil;
+        if (!err && data) {
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]] && [j[@"responseContext"] isKindOfClass:[NSDictionary class]]) {
+                NSString *v = j[@"responseContext"][@"visitorData"];
+                if ([v isKindOfClass:[NSString class]] && v.length > 0) vd = v;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (vd.length > 0) {
+                self.ytVisitorData = vd;
+                self.ytVisitorFetchedAt = [[NSDate date] timeIntervalSince1970];
+            }
+            if (cb) cb(self.ytVisitorData ?: @"");
+        });
+    }];
+    [task resume];
+}
+
+- (void)fetchYTAccessToken:(void (^)(NSString *accessToken))cb {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *rt = [ud stringForKey:kPrefYTRefresh];
+    if (rt.length < 10) {
+        if (cb) cb(nil);
+        return;
     }
+    NSString *cached = [ud stringForKey:kPrefYTAccess];
+    double exp = [ud doubleForKey:kPrefYTExp];
+    double now = [[NSDate date] timeIntervalSince1970];
+    if (cached.length > 10 && exp > now + 120.0) {
+        if (cb) cb(cached);
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/o/oauth2/token"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kYTTvUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+    [req setValue:@"https://www.youtube.com/tv" forHTTPHeaderField:@"Referer"];
+    NSDictionary *body = @{
+        @"client_id": kYTOAuthClientId,
+        @"client_secret": kYTOAuthClientSecret,
+        @"refresh_token": rt,
+        @"grant_type": @"refresh_token"
+    };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
-    NSDictionary *clientDict = useVR
-        ? @{ @"clientName": @"ANDROID_VR", @"clientVersion": @"1.56.21", @"deviceMake": @"Oculus", @"deviceModel": @"Quest 3", @"osName": @"Android", @"osVersion": @"12L", @"hl": @"vi", @"gl": @"VN" }
-        : @{ @"clientName": @"IOS", @"clientVersion": @"20.10.4", @"deviceMake": @"Apple", @"deviceModel": @"iPhone16,2", @"osName": @"iPhone", @"osVersion": @"18.3.2.22D82", @"hl": @"vi", @"gl": @"VN" };
-    NSDictionary *body = @{ @"videoId": videoId, @"context": @{ @"client": clientDict } };
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *tok = nil;
+        double newExp = 0;
+        if (!err && data) {
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([j isKindOfClass:[NSDictionary class]] && [j[@"access_token"] isKindOfClass:[NSString class]]) {
+                tok = j[@"access_token"];
+                double ei = [j[@"expires_in"] doubleValue];
+                if (ei <= 0) ei = 3600;
+                newExp = [[NSDate date] timeIntervalSince1970] + ei;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (tok.length > 10) {
+                [ud setObject:tok forKey:kPrefYTAccess];
+                [ud setDouble:newExp forKey:kPrefYTExp];
+            }
+            if (cb) cb(tok);
+        });
+    }];
+    [task resume];
+}
+
+- (void)startYouTubeTVLogin {
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/o/oauth2/device/code"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kYTTvUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+    [req setValue:@"https://www.youtube.com/tv" forHTTPHeaderField:@"Referer"];
+    NSDictionary *body = @{
+        @"client_id": kYTOAuthClientId,
+        @"device_id": [[NSUUID UUID] UUIDString],
+        @"device_model": @"ytlr:samsung:smarttv",
+        @"scope": @"http://gdata.youtube.com https://www.googleapis.com/auth/youtube"
+    };
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
     NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (err || !data) {
-                if (!useVR) {
-                    [self resolveAndPlayYouTubeVideoId:videoId title:title useVRClient:YES];
+                [self showAlert:@"Dang nhap YouTube" message:[NSString stringWithFormat:@"Khong lay duoc ma TV (%ld).", (long)err.code]];
+                return;
+            }
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSString *userCode = [j isKindOfClass:[NSDictionary class]] ? j[@"user_code"] : nil;
+            NSString *deviceCode = [j isKindOfClass:[NSDictionary class]] ? j[@"device_code"] : nil;
+            NSString *verifyUrl = [j isKindOfClass:[NSDictionary class]] ? (j[@"verification_url"] ?: @"https://www.google.com/device") : @"https://www.google.com/device";
+            if (userCode.length == 0 || deviceCode.length == 0) {
+                [self showAlert:@"Dang nhap YouTube" message:@"Khong nhan duoc ma TV tu YouTube."];
+                return;
+            }
+            [self showYouTubeTVCodePrompt:userCode deviceCode:deviceCode verifyURL:verifyUrl statusNote:nil];
+        });
+    }];
+    [task resume];
+}
+
+- (void)showYouTubeTVCodePrompt:(NSString *)userCode deviceCode:(NSString *)deviceCode verifyURL:(NSString *)verifyUrl statusNote:(NSString *)note {
+    UIViewController *vc = [self topViewController];
+    if (!vc) return;
+    NSString *msg = [NSString stringWithFormat:@"1. Mo tren dien thoai:\n%@\n\n2. Nhap ma:\n%@\n\n3. Dang nhap Google roi bam Xac nhan.%@",
+                     verifyUrl, userCode, note.length > 0 ? [NSString stringWithFormat:@"\n\n(%@)", note] : @""];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Dang nhap YouTube (Ma TV)"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Da nhap xong (Xac nhan)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [self pollYouTubeTVDeviceCode:deviceCode userCode:userCode verifyURL:verifyUrl];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)pollYouTubeTVDeviceCode:(NSString *)deviceCode userCode:(NSString *)userCode verifyURL:(NSString *)verifyUrl {
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/o/oauth2/token"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:kYTTvUA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+    [req setValue:@"https://www.youtube.com/tv" forHTTPHeaderField:@"Referer"];
+    NSDictionary *body = @{
+        @"client_id": kYTOAuthClientId,
+        @"client_secret": kYTOAuthClientSecret,
+        @"code": deviceCode,
+        @"grant_type": @"http://oauth.net/grant_type/device/1.0"
+    };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSDictionary *j = (!err && data) ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            NSString *rt = [j isKindOfClass:[NSDictionary class]] ? j[@"refresh_token"] : nil;
+            NSString *at = [j isKindOfClass:[NSDictionary class]] ? j[@"access_token"] : nil;
+            if (rt.length > 10 && at.length > 10) {
+                NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+                double ei = [j[@"expires_in"] doubleValue];
+                if (ei <= 0) ei = 3600;
+                [ud setObject:rt forKey:kPrefYTRefresh];
+                [ud setObject:at forKey:kPrefYTAccess];
+                [ud setDouble:([[NSDate date] timeIntervalSince1970] + ei) forKey:kPrefYTExp];
+                [self showAlert:@"Dang nhap YouTube" message:@"Thanh cong! Tu gio nghe nhac YouTube se khong bi hoi bot."];
+                if (self.pendingYTVideoId.length == 11) {
+                    [self resolveYouTubeVideoId:self.pendingYTVideoId title:self.pendingYTTitle stage:0];
+                }
+                return;
+            }
+            NSString *errCode = [j isKindOfClass:[NSDictionary class]] ? j[@"error"] : nil;
+            if ([errCode isEqualToString:@"authorization_pending"] || [errCode isEqualToString:@"slow_down"]) {
+                [self showYouTubeTVCodePrompt:userCode deviceCode:deviceCode verifyURL:verifyUrl statusNote:@"Chua thay xac nhan tren dien thoai, bam thu lai"];
+            } else {
+                [self showAlert:@"Dang nhap YouTube" message:[NSString stringWithFormat:@"Loi: %@", errCode ?: @"Ma het han, thu lay ma moi"]];
+            }
+        });
+    }];
+    [task resume];
+}
+
+- (void)logoutYouTube {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud removeObjectForKey:kPrefYTRefresh];
+    [ud removeObjectForKey:kPrefYTAccess];
+    [ud removeObjectForKey:kPrefYTExp];
+    [self showAlert:@"YouTube" message:@"Da dang xuat tai khoan YouTube."];
+}
+
+- (void)resolveYouTubeVideoId:(NSString *)videoId title:(NSString *)title stage:(NSInteger)stage {
+    if (videoId.length != 11) return;
+    self.pendingYTVideoId = videoId;
+    self.pendingYTTitle = title;
+    self.pendingYTStage = stage;
+
+    BOOL signedIn = [self isYouTubeSignedIn];
+    [self fetchYTVisitorData:^(NSString *vd) {
+        if (signedIn && stage < 2) {
+            [self fetchYTAccessToken:^(NSString *token) {
+                [self executeYTPlayerVideoId:videoId title:title stage:stage visitorData:vd bearerToken:token];
+            }];
+        } else {
+            [self executeYTPlayerVideoId:videoId title:title stage:stage visitorData:vd bearerToken:nil];
+        }
+    }];
+}
+
+- (void)executeYTPlayerVideoId:(NSString *)videoId title:(NSString *)title stage:(NSInteger)stage visitorData:(NSString *)vd bearerToken:(NSString *)token {
+    NSURL *url = [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:@"https://www.youtube.com" forHTTPHeaderField:@"Origin"];
+
+    NSString *ua = kYTVisionUA;
+    NSString *clientIdHdr = @"101";
+    NSString *clientVerHdr = @"1.02";
+    NSMutableDictionary *clientDict = nil;
+
+    if (token.length > 10 && stage == 0) {
+        // Signed-in IOS client (same as ipad-tube auth_ios_call)
+        ua = kYTIosUA;
+        clientIdHdr = @"5";
+        clientVerHdr = @"20.10.4";
+        clientDict = [@{
+            @"clientName": @"IOS", @"clientVersion": @"20.10.4",
+            @"deviceMake": @"Apple", @"deviceModel": @"iPhone16,2",
+            @"osName": @"iPhone", @"osVersion": @"18.3.2.22D82",
+            @"userAgent": ua, @"hl": @"vi", @"gl": @"VN"
+        } mutableCopy];
+        [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
+    } else if (token.length > 10 && stage == 1) {
+        // Signed-in TVHTML5 client (same as ipad-tube tv_call)
+        ua = kYTTvUA;
+        clientIdHdr = @"7";
+        clientVerHdr = @"7.20251120.13.00";
+        clientDict = [@{
+            @"clientName": @"TVHTML5", @"clientVersion": @"7.20251120.13.00",
+            @"userAgent": ua, @"hl": @"vi", @"gl": @"VN"
+        } mutableCopy];
+        [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
+    } else if (stage == 0 || (token.length > 10 && stage == 2)) {
+        // Anonymous VISIONOS client + visitorData (same as ipad-tube hlsclient.rs)
+        ua = kYTVisionUA;
+        clientIdHdr = @"101";
+        clientVerHdr = @"1.02";
+        clientDict = [@{
+            @"clientName": @"VISIONOS", @"clientVersion": @"1.02",
+            @"deviceMake": @"Apple", @"deviceModel": @"RealityDevice17,1",
+            @"osName": @"visionOS", @"osVersion": @"26.5.23O471",
+            @"userAgent": ua, @"hl": @"vi", @"gl": @"VN"
+        } mutableCopy];
+    } else if (stage == 1) {
+        // Anonymous IOS client + visitorData
+        ua = kYTIosUA;
+        clientIdHdr = @"5";
+        clientVerHdr = @"20.10.4";
+        clientDict = [@{
+            @"clientName": @"IOS", @"clientVersion": @"20.10.4",
+            @"deviceMake": @"Apple", @"deviceModel": @"iPhone16,2",
+            @"osName": @"iPhone", @"osVersion": @"18.3.2.22D82",
+            @"userAgent": ua, @"hl": @"vi", @"gl": @"VN"
+        } mutableCopy];
+    } else {
+        // Anonymous ANDROID_VR fallback
+        ua = @"com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+        clientIdHdr = @"28";
+        clientVerHdr = @"1.56.21";
+        clientDict = [@{
+            @"clientName": @"ANDROID_VR", @"clientVersion": @"1.56.21",
+            @"deviceMake": @"Oculus", @"deviceModel": @"Quest 3",
+            @"osName": @"Android", @"osVersion": @"12L",
+            @"userAgent": ua, @"hl": @"vi", @"gl": @"VN"
+        } mutableCopy];
+    }
+
+    if (vd.length > 0 && token.length == 0) {
+        clientDict[@"visitorData"] = vd;
+        [req setValue:vd forHTTPHeaderField:@"X-Goog-Visitor-Id"];
+    }
+    [req setValue:ua forHTTPHeaderField:@"User-Agent"];
+    [req setValue:clientIdHdr forHTTPHeaderField:@"X-YouTube-Client-Name"];
+    [req setValue:clientVerHdr forHTTPHeaderField:@"X-YouTube-Client-Version"];
+
+    NSDictionary *body = @{
+        @"videoId": videoId,
+        @"contentCheckOk": @YES,
+        @"racyCheckOk": @YES,
+        @"context": @{ @"client": clientDict }
+    };
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
+
+    NSURLSessionDataTask *task = [self.urlSession dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (err || !data) {
+                if (stage < 2) {
+                    [self resolveYouTubeVideoId:videoId title:title stage:stage + 1];
                 } else {
-                    [self showAlert:@"YouTube truc tiep" message:[NSString stringWithFormat:@"Loi ket noi (%ld): %@", (long)err.code, err.localizedDescription ?: @"Khong ket noi duoc"]];
+                    [self showYouTubeErrorAlert:[NSString stringWithFormat:@"Loi ket noi (%ld): %@", (long)err.code, err.localizedDescription ?: @"Khong ket noi duoc"]];
                 }
                 return;
             }
@@ -864,11 +1169,9 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
             NSMutableArray *candidates = [NSMutableArray array];
 
             if ([sd isKindOfClass:[NSDictionary class]]) {
-                // 1. Native Apple HLS (.m3u8) - most reliable on iOS 8.4 AVPlayer
                 if ([sd[@"hlsManifestUrl"] isKindOfClass:[NSString class]] && [sd[@"hlsManifestUrl"] length] > 0) {
                     [candidates addObject:sd[@"hlsManifestUrl"]];
                 }
-                // 2. Progressive MP4 (e.g. itag 18, muxed AAC audio) - natively supported on iOS 8.4
                 if ([sd[@"formats"] isKindOfClass:[NSArray class]]) {
                     for (NSDictionary *f in sd[@"formats"]) {
                         NSString *u = [f isKindOfClass:[NSDictionary class]] ? f[@"url"] : nil;
@@ -878,7 +1181,6 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
                         }
                     }
                 }
-                // 3. Adaptive audio/mp4 (DASH) as last fallback
                 NSArray *adaptive = sd[@"adaptiveFormats"];
                 if ([adaptive isKindOfClass:[NSArray class]]) {
                     for (NSDictionary *f in adaptive) {
@@ -905,17 +1207,17 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
                                    headers:@{ @"User-Agent": ua }
                         saveAsDirectStream:NO
                                    videoId:videoId
-                                    usedVR:useVR];
+                                     stage:stage];
                 return;
             }
 
-            if (!useVR) {
-                [self resolveAndPlayYouTubeVideoId:videoId title:title useVRClient:YES];
+            if (stage < 2) {
+                [self resolveYouTubeVideoId:videoId title:title stage:stage + 1];
                 return;
             }
 
             NSString *reason = json[@"playabilityStatus"][@"reason"] ?: json[@"playabilityStatus"][@"status"] ?: @"Khong lay duoc luong audio";
-            [self showAlert:@"YouTube truc tiep" message:[NSString stringWithFormat:@"Khong phat duoc video nay: %@", reason]];
+            [self showYouTubeErrorAlert:[NSString stringWithFormat:@"Khong phat duoc: %@", reason]];
         });
     }];
     [task resume];
@@ -956,7 +1258,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
                 NSString *name = it[@"title"];
                 NSString *vid = it[@"videoId"];
                 [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                    [self resolveAndPlayYouTubeVideoId:vid title:name useVRClient:NO];
+                    [self resolveYouTubeVideoId:vid title:name stage:0];
                 }]];
             }
             [sheet addAction:[UIAlertAction actionWithTitle:@"Dong" style:UIAlertActionStyleCancel handler:nil]];
@@ -1010,7 +1312,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     NSString *savedYTVid = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefLastYTVid];
     if (savedYTVid.length == 11) {
         NSString *st = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamTitle] ?: @"YouTube";
-        [self resolveAndPlayYouTubeVideoId:savedYTVid title:st useVRClient:NO];
+        [self resolveYouTubeVideoId:savedYTVid title:st stage:0];
         return;
     }
     NSString *savedStream = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefStreamURL];
@@ -1040,7 +1342,7 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
             [self showAlert:@"YouTube" message:@"Khong tim thay Video ID hop le trong link."];
             return;
         }
-        [self resolveAndPlayYouTubeVideoId:vid title:nil useVRClient:NO];
+        [self resolveYouTubeVideoId:vid title:nil stage:0];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Huy" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:ac animated:YES completion:nil];
@@ -1123,6 +1425,15 @@ static NSArray *splitIntoTTSChunks(NSString *text, NSUInteger maxLen) {
     [ac addAction:[UIAlertAction actionWithTitle:@"Dan link YouTube..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self promptYouTubeLink];
     }]];
+    if ([self isYouTubeSignedIn]) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"Dang xuat YouTube (Da dang nhap)" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self logoutYouTube];
+        }]];
+    } else {
+        [ac addAction:[UIAlertAction actionWithTitle:@"Dang nhap YouTube (Ma TV)..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [self startYouTubeTVLogin];
+        }]];
+    }
     [ac addAction:[UIAlertAction actionWithTitle:@"Tim nhac MP3 Online..." style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
         [self promptMusicSearchWithSource:@"audius" title:@"Tim nhac MP3 Online"];
     }]];
