@@ -15,18 +15,18 @@ Author: ntdat911
 Name: Bat Thu Vo Chuong
 
 Package: com.ntdat911.hidprobe
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm
 Maintainer: ntdat911
-Installed-Size: 148
+Installed-Size: 196
 Depends: firmware (>= 8.0)
-Filename: debs/com.ntdat911.hidprobe_1.0.0_iphoneos-arm.deb
-Size: 6864
-MD5sum: d3934bb668024f527e754bda8d3a70c6
-SHA1: f2c0e85b943aa432ff686969bf04b4e7a492e569
-SHA256: 70ce2e1b96a36cdf5a688fdb18a2c01d7e6e627153d417767f9b15965de55520
+Filename: debs/com.ntdat911.hidprobe_1.0.1_iphoneos-arm.deb
+Size: 18386
+MD5sum: aced8c8a1082ce31a583d5cbe6295858
+SHA1: f55e603fb3427f05f6f184425d231f86f9900257
+SHA256: eb28f11b902b69a188e8eb185ebb85d75ffcc31d8414e4c7916b5364f04d05b9
 Section: Development
-Description: Diagnostic probe for IOHIDEventSystem and IOHIDManager mouse/keyboard events on iOS 8.4
+Description: GUI diagnostic app for IOHIDEventSystem, IOHIDManager and Bluetooth mouse/keyboard on iOS 8.4
 Author: ntdat911
 Name: HID Probe
 
