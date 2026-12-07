@@ -47,16 +47,16 @@ Author: ntdat911
 Name: iBookMusic
 
 Package: com.ntdat911.simonmouse
-Version: 1.5.0
+Version: 1.5.1
 Architecture: iphoneos-arm
 Maintainer: ntdat911
-Installed-Size: 296
+Installed-Size: 328
 Depends: firmware (>= 8.0), mobilesubstrate
-Filename: debs/com.ntdat911.simonmouse_1.5.0_iphoneos-arm.deb
-Size: 21310
-MD5sum: 9510aa6b3191bc97cf17d9cd4138b139
-SHA1: 842fe1d3f6c7b9da6d643f2a032e427e04643a3a
-SHA256: c011342b54c81ab0da1b84a341c760d1595b41e351a77649a707dc0fbade2c18
+Filename: debs/com.ntdat911.simonmouse_1.5.1_iphoneos-arm.deb
+Size: 23584
+MD5sum: 3b8a82ef2f8c91bc01e16b6d7d59eda8
+SHA1: a831b1ae50929b4ada1fc0971b1fc134473105b5
+SHA256: 4562e9cc82ab318d0a1c4eaab576e1c1a91d6b0eec29ead4aec7b871006d0ef1
 Section: Tweaks
 Description: Native Bluetooth BLE/Classic mouse cursor & touch injection for iOS 8.4 (no BTstack needed)
 Author: ntdat911
