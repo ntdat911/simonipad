@@ -85,10 +85,10 @@ Maintainer: user
 Installed-Size: 420
 Depends: firmware (>= 8.0)
 Filename: debs/com.user.antibackup_1.2.1_iphoneos-arm.deb
-Size: 132842
-MD5sum: 383102db9879970dac77165f08955665
-SHA1: 1fe45944ab2ddee1f69a0812c39816ffa4d65541
-SHA256: 09fbaa2e1dbf88cb2912863635e717f7e69e3f16b00b53f3c2d1024e3a8c20e6
+Size: 96252
+MD5sum: 7d703b567ee81b752882967ab268dec5
+SHA1: 3f5bac02d3328772262e7f552c51c502996d208c
+SHA256: d1cf53496bbc84bdbfc2ac6f4b9ef24484a943a0043b181f00611af3f51c687b
 Section: Utilities
 Description: Antigravity Remote HTML Client (Backup - ntdat092) with OTA UI Update for iOS 8.4 (iPad 2,5)
 Author: user
