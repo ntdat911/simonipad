@@ -78,3 +78,19 @@ Description: Nghe nhac & Radio truc tuyen chay nen tat man hinh cho iOS 8.4 (32-
 Author: ntdat911
 Name: SimonRadio
 
+Package: com.user.antiipad
+Version: 1.2.1
+Architecture: iphoneos-arm
+Maintainer: user
+Installed-Size: 412
+Depends: firmware (>= 8.0)
+Filename: debs/com.user.antiipad_1.2.1_iphoneos-arm.deb
+Size: 130402
+MD5sum: 3203913a6bfdcd93ce767e18db8073d7
+SHA1: b2521051c584ca53375cc137fb6381e207dcef7b
+SHA256: 9b446bf456a7ee8d5ea75f5743affda7a8e4ca27f788270b5fbc221ef92a7bd4
+Section: Utilities
+Description: Antigravity Remote HTML Client with OTA UI Update for iOS 8.4 (iPad 2,5)
+Author: user
+Name: AntiIPad
+
